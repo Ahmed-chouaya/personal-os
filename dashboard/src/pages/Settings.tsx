@@ -5,7 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { toast } from 'sonner'
 import { Textarea } from '@/components/ui/textarea'
-import { api, type Tool } from '../api'
+import { api, type Agent, type Autopilot, type Tool } from '../api'
 import type { PageProps } from '../App'
 import type { Catalog } from '../model-picker'
 import { appName, Column, Header, ListItem } from '../shell'
@@ -100,17 +100,36 @@ const CADENCE: [string, string, string][] = [
 ]
 
 function Schedules({ tick, topics }: { tick: number; topics: { name: string; paused: boolean }[] }) {
-  const s = useSettings(tick)
+  const aps = useFetch<Autopilot[]>('/autopilots', tick)
+  const agents = useFetch<Agent[]>('/agents', tick)
+  const [draft, setDraft] = useState<Record<number, { every: string; agent: string }>>({})
+  const [msg, setMsg] = useState('')
+  const state = (a: Autopilot) => draft[a.id] ?? { every: String(a.every_days), agent: a.agent_id ? String(a.agent_id) : 'job' }
+  const change = (id: number, patch: Partial<{ every: string; agent: string }>) => setDraft(d => ({ ...d, [id]: { ...state(aps.data!.find(x => x.id === id)!), ...patch } }))
+  const save = (a: Autopilot) => {
+    const v = state(a)
+    return api(`/autopilots/${a.id}`, 'PUT', { every_days: Number(v.every) || 0, agent_id: v.agent === 'job' ? null : Number(v.agent) })
+  }
+  const label = (k: string) => CADENCE.find(([kind]) => kind === k)?.[1] ?? k
   return (
     <>
-      <H2 lead="How often each department works, in days. 0 turns it off. A job runs when it's due, background work is allowed, and the daily budget isn't used up.">Schedules</H2>
-      <Section f={s.f}>{() => <>
-        {CADENCE.map(([k, q, hint]) => (
-          <Row key={k} q={q} hint={hint}>
-            <Input className="w-20" aria-label={`${q}, every how many days`} value={s.value(`every.${k}`)} onChange={e => s.change(`every.${k}`, e.target.value)} />
-            <Act variant="ghost" onRun={() => api<{ job_id: number }>(`/run/${k}`, 'POST').then(r => toast(`${q} queued`, { description: 'It starts as soon as nothing else is running.', action: { label: 'Open job', onClick: () => { location.hash = `/jobs/${r.job_id}` } } }))} title="Queue it now, ahead of the schedule">Run now</Act>
-          </Row>))}
-        <div className="flex items-center gap-3 pt-4"><Act variant="default" onRun={s.save}>Save schedules</Act><span className="text-sm text-muted-foreground" role="status">{s.state}</span></div>
+      <H2 lead="How often each department works, in days. 0 turns it off. An autopilot pauses itself after 5 failed runs in a row; turn it back on here.">Schedules</H2>
+      <Section f={aps}>{() => <>
+        {(aps.data ?? []).map(a => {
+          const v = state(a)
+          return (
+            <Row key={a.id} q={label(a.kind)} hint={a.enabled === 0 ? `Paused: ${a.paused_reason ?? 'off'}` : `Due ${new Date(a.next_at * 1000).toLocaleString()}`}>
+              <Input className="w-20" aria-label={`${label(a.kind)}, every how many days`} value={v.every} onChange={e => change(a.id, { every: e.target.value })} />
+              <select className="h-9 w-44 rounded-md border bg-background px-2 text-sm text-foreground" aria-label={`${label(a.kind)}, agent`} value={v.agent} onChange={e => change(a.id, { agent: e.target.value })}>
+                <option value="job">The usual job</option>
+                {(agents.data ?? []).map(ag => <option key={ag.id} value={String(ag.id)}>{ag.name}</option>)}
+              </select>
+              <Act variant="ghost" onRun={() => save(a).then(() => { setMsg('Saved.'); return api<{ job_id: number }>(`/run/${a.kind}`, 'POST') }).then(r => toast(`${label(a.kind)} queued`, { description: 'It starts as soon as nothing else is running.', action: { label: 'Open job', onClick: () => { location.hash = `/jobs/${r.job_id}` } } }))} title="Save, then queue it now">Run now</Act>
+              {a.enabled === 0 && <Act onRun={() => api(`/autopilots/${a.id}/resume`, 'POST').then(() => { setMsg('Turned back on.'); aps.reload?.() })}>Turn it back on</Act>}
+            </Row>
+          )
+        })}
+        <div className="flex items-center gap-3 pt-4"><Act variant="default" onRun={() => Promise.all((aps.data ?? []).map(save)).then(() => setMsg('Saved.'))}>Save schedules</Act><span className="text-sm text-muted-foreground" role="status">{msg}</span></div>
       </>}</Section>
       <div className="mt-10"><H2 lead="Edit them under “Research topics” in your goals. A topic pauses after three “not useful” answers in a row.">Research topics</H2></div>
       {topics.length === 0 && <p className="text-sm text-muted-foreground">No topics yet. <a className="underline" href="#/settings/goals">Add some to your goals.</a></p>}

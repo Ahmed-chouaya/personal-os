@@ -12,7 +12,8 @@ mkdir -p "$DATA"
 "$ROOT/daemon/target/debug/posd" serve &
 PID=$!
 sleep 1
-for k in brief weekly_review eng_review drafts github_profile career ideas research; do
-  curl -s -X PUT -H 'X-POS: 1' -H 'Content-Type: application/json' -d "{\"every.$k\":\"0\"}" "http://127.0.0.1:$1/api/settings" >/dev/null || true
+# Autopilots own the schedule now; keep every one of them off during tests.
+for id in $(curl -s -H 'X-POS: 1' "http://127.0.0.1:$1/api/autopilots" | python3 -c "import json,sys; print(' '.join(str(a['id']) for a in json.load(sys.stdin)))"); do
+  curl -s -X PUT -H 'X-POS: 1' -H 'Content-Type: application/json' -d '{"enabled":false}' "http://127.0.0.1:$1/api/autopilots/$id" >/dev/null || true
 done
 wait $PID

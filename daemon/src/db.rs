@@ -72,8 +72,21 @@ CREATE TABLE IF NOT EXISTS agents(
   builtin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS comments(
   id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL, body TEXT NOT NULL,
-  attachments TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);
+  attachments TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
+  source TEXT NOT NULL DEFAULT 'author', author_run_id INTEGER);
 CREATE INDEX IF NOT EXISTS comments_issue ON comments(issue_id);
+-- v5 phase 2: autopilots and the per-run agent tokens (pos CLI).
+CREATE TABLE IF NOT EXISTS autopilots(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL UNIQUE, agent_id INTEGER,
+  every_days INTEGER NOT NULL DEFAULT 7, hour INTEGER NOT NULL DEFAULT 8,
+  enabled INTEGER NOT NULL DEFAULT 1, next_at INTEGER NOT NULL,
+  fail_streak INTEGER NOT NULL DEFAULT 0, last_run_id INTEGER, paused_reason TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS run_tokens(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL, issue_id INTEGER NOT NULL,
+  token_sha256 TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
+  chars INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS run_tokens_job ON run_tokens(job_id);
 ";
 
 /// User-editable settings with defaults. Values are stored as text.
@@ -138,6 +151,25 @@ fn migrate(c: &Connection) {
     let _ = c.execute("ALTER TABLE jobs ADD COLUMN failure_reason TEXT", []);
     let _ = c.execute("CREATE INDEX IF NOT EXISTS jobs_issue ON jobs(issue_id)", []);
     let _ = c.execute("ALTER TABLE events ADD COLUMN issue_id INTEGER", []);
+    // v5 phase 2: comment authorship and the autopilot that caused a run.
+    let _ = c.execute("ALTER TABLE comments ADD COLUMN source TEXT NOT NULL DEFAULT 'author'", []);
+    let _ = c.execute("ALTER TABLE comments ADD COLUMN author_run_id INTEGER", []);
+    let _ = c.execute("ALTER TABLE jobs ADD COLUMN autopilot_id INTEGER", []);
+    // The autopilots are seeded once and then own their schedule (settings only mirror outwards).
+    let seeded: String = c.query_row("SELECT value FROM settings WHERE key='autopilots_seeded'", [], |r| r.get(0)).unwrap_or_default();
+    if seeded.is_empty() {
+        let now = now();
+        let hour = setting_i64(c, "brief_hour").clamp(0, 23);
+        for (i, kind) in ["brief", "weekly_review", "eng_review", "drafts", "github_profile", "career", "ideas", "research"].iter().enumerate() {
+            let e: i64 = setting(c, &format!("every.{kind}")).trim().parse().unwrap_or(0);
+            let next = if *kind == "brief" { next_brief_slot(now, hour) } else { now + e.max(1) * 86400 + i as i64 * 86400 };
+            let _ = c.execute(
+                "INSERT OR IGNORE INTO autopilots(kind,every_days,hour,enabled,next_at,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+                params![kind, e, hour, (e > 0) as i64, next, now],
+            );
+        }
+        let _ = set_setting(c, "autopilots_seeded", "1");
+    }
     // The built-in agents (spec §1): neither can be deleted; their profile and private flag are fixed.
     let now = now();
     let _ = c.execute(
@@ -154,6 +186,14 @@ fn migrate(c: &Connection) {
 
 pub const CHIEF_INSTRUCTIONS: &str = "You are the author's chief of staff. Turn rough asks into clear, small issues with a concrete outcome. You have no tools: work only from what you are given.";
 pub const STUDIO_INSTRUCTIONS: &str = "You are the author's studio agent. Work only inside your working folder, follow BRIEF.md, and use your skills to make the files the brief asks for.";
+
+/// The next local occurrence of `hour` (the brief slot), or tomorrow when it has passed.
+fn next_brief_slot(now: i64, hour: i64) -> i64 {
+    use chrono::{Datelike, Local, TimeZone};
+    let Some(dt) = Local.timestamp_opt(now, 0).single() else { return now + 3600 };
+    let Some(today) = Local.with_ymd_and_hms(dt.year(), dt.month(), dt.day(), hour.clamp(0, 23) as u32, 0, 0).single() else { return now + 3600 };
+    if today.timestamp() > now { today.timestamp() } else { today.timestamp() + 86400 }
+}
 
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -195,9 +235,11 @@ pub struct Job {
     pub private_context: Option<i64>,
     pub prev_status: Option<String>,
     pub failure_reason: Option<String>,
+    /// v5 phase 2: the autopilot that caused this auto run, when one did.
+    pub autopilot_id: Option<i64>,
 }
 
-pub const JOB_COLS: &str = "id,source,kind,topic,title,prompt,priority,state,created_at,started_at,finished_at,attempts,error,output,session_id,num_turns,cost_usd,score,score_reason,score_note,scored_at,thread_id,sent_prompt,dismissed_at,model,effort,attachments,issue_id,agent_id,profile,private_context,prev_status,failure_reason";
+pub const JOB_COLS: &str = "id,source,kind,topic,title,prompt,priority,state,created_at,started_at,finished_at,attempts,error,output,session_id,num_turns,cost_usd,score,score_reason,score_note,scored_at,thread_id,sent_prompt,dismissed_at,model,effort,attachments,issue_id,agent_id,profile,private_context,prev_status,failure_reason,autopilot_id";
 
 pub fn row_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     Ok(Job {
@@ -234,6 +276,7 @@ pub fn row_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
         private_context: r.get(30)?,
         prev_status: r.get(31)?,
         failure_reason: r.get(32)?,
+        autopilot_id: r.get(33)?,
     })
 }
 
@@ -412,6 +455,7 @@ pub fn set_setting(c: &Connection, key: &str, value: &str) -> rusqlite::Result<(
 /// A finished agent run survives a crash: its transcript's last result is trusted (v5 §2.6).
 pub fn recover(c: &Connection, data: &Path) -> rusqlite::Result<()> {
     for j in jobs_where(c, "state='running'", [])? {
+        crate::autopilots::revoke(c, j.id);
         if j.kind == "agent_run" {
             if let Some((output, ok)) = transcript_result(data, j.id) {
                 if ok {
@@ -438,6 +482,9 @@ pub fn recover(c: &Connection, data: &Path) -> rusqlite::Result<()> {
         event(c, Some(j.id), "interrupted", msg);
         if j.kind == "agent_run" {
             crate::issues::finish_run(c, &j, "failed");
+        }
+        if j.source == "auto" {
+            crate::autopilots::finished(c, &j, false);
         }
     }
     Ok(())

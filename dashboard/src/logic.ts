@@ -1,18 +1,20 @@
-import type { Action, Job, Proposal } from './api'
+import type { Action, Autopilot, Job, Proposal } from './api'
 
-export type NeedKind = 'proposal' | 'post' | 'failed' | 'result'
-export interface Need { key: string; kind: NeedKind; group: 0 | 1 | 2; at: number; proposal?: Proposal; action?: Action; job?: Job }
+export type NeedKind = 'proposal' | 'post' | 'failed' | 'result' | 'autopilot'
+export interface Need { key: string; kind: NeedKind; group: 0 | 1 | 2; at: number; proposal?: Proposal; action?: Action; job?: Job; autopilot?: Autopilot }
 
 export const GROUPS = ['Waiting for your decision', 'Something went wrong', 'Ready to read'] as const
 const WEEK = 7 * 86400
 
 /** One ranked list of everything waiting on the author (spec §2). Pure, so the order is testable. */
-export function rankNeeds(proposals: Proposal[], actions: Action[], jobs: Job[], inbox: Job[], now: number): Need[] {
+export function rankNeeds(proposals: Proposal[], actions: Action[], jobs: Job[], inbox: Job[], autopilots: Autopilot[], now: number): Need[] {
   const out: Need[] = []
   for (const p of proposals) if (p.state === 'pending') out.push({ key: `p${p.id}`, kind: 'proposal', group: 0, at: p.created_at ?? 0, proposal: p })
   for (const a of actions) if (a.state === 'unknown' || a.state === 'missed') out.push({ key: `a${a.id}`, kind: 'post', group: 1, at: a.executed_at ?? a.run_at, action: a })
   for (const j of jobs) if (j.state === 'failed' && !j.dismissed_at && (j.finished_at ?? j.created_at) >= now - WEEK) out.push({ key: `j${j.id}`, kind: 'failed', group: 1, at: j.finished_at ?? j.created_at, job: j })
   for (const j of inbox) out.push({ key: `r${j.id}`, kind: 'result', group: 2, at: j.finished_at ?? 0, job: j })
+  // v5 phase 2: a paused autopilot is a problem the author must clear.
+  for (const a of autopilots) if (a.enabled === 0 && a.paused_reason) out.push({ key: `ap${a.id}`, kind: 'autopilot', group: 1, at: a.updated_at, autopilot: a })
   // Group first (decisions, problems, reading), then newest first inside a group.
   return out.sort((x, y) => x.group - y.group || y.at - x.at)
 }

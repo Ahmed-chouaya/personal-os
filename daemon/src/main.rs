@@ -1,11 +1,13 @@
 mod actions;
 mod api;
+mod autopilots;
 mod chat;
 mod connectors;
 mod db;
 mod issues;
 mod models;
 mod ocsandbox;
+mod pos;
 mod runner;
 mod sched;
 mod studio;
@@ -155,22 +157,70 @@ async fn scheduler(app: Arc<App>) {
                 .query_row("SELECT count(*) FROM jobs WHERE source='auto' AND state IN ('queued','running')", [], |r| r.get(0))
                 .unwrap_or(1);
             if busy == 0 {
-                let idle = match sched::gate_reason(&c, now) {
+                let gate = sched::gate_reason(&c, now);
+                let idle = match gate {
                     Some(r) => format!("paused: {r}"),
-                    None => match sched::next_due(&c, now, &app.goals(), &app.projects_root(&c), &|| {
-                        if now - gh.get().0 > 3600 {
-                            let ok = connectors::connections().map(|v| v["github"]["connected"] == true).unwrap_or(false);
-                            gh.set((now, ok));
+                    None => {
+                        let gh = || {
+                            if now - gh.get().0 > 3600 {
+                                let ok = connectors::connections().map(|v| v["github"]["connected"] == true).unwrap_or(false);
+                                gh.set((now, ok));
+                            }
+                            gh.get().1
+                        };
+                        let public = sched::section(&app.goals(), "Public profile");
+                        let mut launched = false;
+                        let mut reason = "idle: nothing due".to_string();
+                        // At most one job per pass; preconditions that fail advance the row and the next one gets a turn.
+                        for _ in 0..autopilots::KINDS.len() {
+                            let Some(a) = autopilots::due(&c, now).ok().flatten() else { break };
+                            let Some(d) = sched::candidate(&c, &a.kind, now, &app.goals(), &app.projects_root(&c), &gh) else {
+                                autopilots::skip(&c, &a, now);
+                                continue;
+                            };
+                            match a.agent_id {
+                                None => {
+                                    if let Ok(id) = db::add_job(&c, "auto", d.kind, d.topic.as_deref(), &d.title, "", 5) {
+                                        let _ = c.execute("UPDATE jobs SET autopilot_id=?1 WHERE id=?2", params![a.id, id]);
+                                        autopilots::started(&c, &a, id);
+                                        launched = true;
+                                    }
+                                }
+                                Some(agent_id) => {
+                                    let Some(agent) = db::get_agent(&c, agent_id).ok().flatten() else {
+                                        let _ = c.execute("UPDATE autopilots SET enabled=0, paused_reason='its agent was deleted', updated_at=?1 WHERE id=?2", params![now, a.id]);
+                                        continue;
+                                    };
+                                    if agent.profile == "workspace" && !app.canary.lock().unwrap().ok {
+                                        reason = "paused: the sandbox check failed".into();
+                                        autopilots::skip(&c, &a, now);
+                                        continue;
+                                    }
+                                    // One rolling issue per autopilot; never private, never the department prompt.
+                                    let title = format!("{}: ongoing", sched::department(&a.kind));
+                                    let issue: Option<i64> = c.query_row("SELECT id FROM issues WHERE title=?1 AND status NOT IN ('done','cancelled') ORDER BY id DESC LIMIT 1", [&title], |r| r.get(0)).ok();
+                                    let issue = match issue {
+                                        Some(i) => i,
+                                        None => {
+                                            let short = format!("Autopilot run for the {} department. Its brief is the run's focus.", sched::department(&a.kind));
+                                            c.execute("INSERT INTO issues(title,description,status,priority,assignee_agent,created_at,updated_at) VALUES(?1,?2,'todo','none',?3,?4,?4)", params![title, short, agent.id, now]).map(|_| c.last_insert_rowid()).unwrap_or(0)
+                                        }
+                                    };
+                                    if issue == 0 { continue; }
+                                    if let Ok(job) = issues::enqueue_run(&c, issue, "auto") {
+                                        let focus = format!("Autopilot: {}\n\n{public}", d.title);
+                                        let _ = c.execute("UPDATE jobs SET autopilot_id=?1, prompt=?2 WHERE id=?3", params![a.id, focus, job]);
+                                        autopilots::started(&c, &a, job);
+                                        launched = true;
+                                    }
+                                }
+                            }
+                            reason = String::new();
+                            break;
                         }
-                        gh.get().1
-                    }) {
-                        Some(d) => {
-                            let _ = db::add_job(&c, "auto", d.kind, d.topic.as_deref(), &d.title, "", 5);
-                            app.notify();
-                            String::new()
-                        }
-                        None => "idle: nothing due".into(),
-                    },
+                        let _ = launched;
+                        reason
+                    }
                 };
                 // Log idle reasons only when they change, so the event log stays readable.
                 if !idle.is_empty() && idle != last_idle {
@@ -293,6 +343,10 @@ async fn worker(app: Arc<App>) {
             if issue.status == "done" || issue.status == "cancelled" {
                 *app.running.lock().unwrap() = None;
                 let _ = c.execute("UPDATE jobs SET state='cancelled', error='issue closed', finished_at=?1 WHERE id=?2", params![db::now(), job.id]);
+                autopilots::revoke(&c, job.id);
+                if job.source == "auto" {
+                    autopilots::finished(&c, &job, false);
+                }
                 db::event(&c, Some(job.id), "cancelled", "the issue was closed before the run started");
                 app.notify();
                 continue;
@@ -378,6 +432,20 @@ async fn worker(app: Arc<App>) {
         } else {
             None
         };
+        // v5 phase 2: the agent's pos channel (unix socket in the workspace), fail closed.
+        let pos_server = match (&sandbox, job.kind.as_str(), job.issue_id) {
+            (Some(_), "agent_run", Some(_)) => match pos::start(app.clone(), &job).await {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    *app.running.lock().unwrap() = None;
+                    studio::cleanup(job.id);
+                    finish(&app, &job, runner::Outcome::Crashed(e, runner::RunResult::default()));
+                    app.notify();
+                    continue;
+                }
+            },
+            _ => None,
+        };
         // eng_review works inside its repo (scheduler picked it under projects_root); everything else in its job folder.
         let cwd = match (job.kind.as_str(), job.topic.as_deref()) {
             ("eng_review", Some(r)) if Path::new(r).join(".git").exists() => PathBuf::from(r),
@@ -406,6 +474,7 @@ async fn worker(app: Arc<App>) {
         let send_steps = move |v: serde_json::Value| { let _ = tx_steps.send((jid, v)); };
         let steps_cb: Option<&(dyn Fn(serde_json::Value) + Send + Sync)> = if job.kind == "agent_run" { Some(&send_steps) } else { None };
         let outcome = runner::run(&bin, &model, effort, &job.kind, job.profile.as_deref(), &prompt, content.as_deref(), &files, sandbox.as_ref(), &cwd, &dir, &cancel, stream, steps_cb).await;
+        drop(pos_server);
         *app.running.lock().unwrap() = None;
         // Sandbox proxy denials become job events (spec v4.6 §4.3): an injection attempt is visible.
         if let runner::Outcome::Finished(ref r) | runner::Outcome::Crashed(_, ref r) = outcome {
@@ -424,6 +493,7 @@ async fn worker(app: Arc<App>) {
 fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
     use runner::Outcome::*;
     let c = app.db.lock().unwrap();
+    autopilots::revoke(&c, job.id);
     let now = db::now();
     let attempts = job.attempts + 1;
     let res = match &outcome {
@@ -443,6 +513,9 @@ fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
                 db::event(&c, Some(job.id), "failed", msg);
                 if job.kind == "agent_run" {
                     issues::finish_run(&c, job, "failed");
+                }
+                if job.source == "auto" {
+                    autopilots::finished(&c, job, false);
                 }
                 return;
             }
@@ -480,6 +553,9 @@ fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
             if job.kind == "agent_run" {
                 issues::finish_run(&c, job, if ok { "succeeded" } else { "failed" });
             }
+            if job.source == "auto" {
+                autopilots::finished(&c, job, ok);
+            }
             return;
         }
         Crashed(e, _) if attempts < 2 && job.kind != "studio" && job.kind != "agent_run" => {
@@ -505,6 +581,9 @@ fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
     db::event(&c, Some(job.id), state, &msg);
     if job.kind == "agent_run" {
         issues::finish_run(&c, job, state);
+    }
+    if job.source == "auto" {
+        autopilots::finished(&c, job, state == "succeeded");
     }
 }
 

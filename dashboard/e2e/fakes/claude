@@ -14,6 +14,7 @@ case "$P" in
   *"POS-RUN: agent_run"*)
     # v5: an agent run. A workspace run writes a file; FAIL_ISSUE in the brief fails plainly.
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"node build.mjs"}}]}}'
+    if printf '%s' "$P" | grep -q POS_COMMENT; then ./pos comment "progress from the run" || true; fi
     if ! printf '%s' "$P" | grep -q FAIL_ISSUE; then
       if [ -d outputs ]; then
         cp "$(dirname "$0")/../../tests/fixtures/tiny.png" outputs/test.png

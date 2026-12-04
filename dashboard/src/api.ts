@@ -115,6 +115,21 @@ export interface LogEvent {
 }
 
 // v5: issues, agents and their runs.
+export interface Autopilot {
+  id: number
+  kind: string
+  agent_id: number | null
+  every_days: number
+  hour: number
+  enabled: number
+  next_at: number
+  fail_streak: number
+  last_run_id: number | null
+  paused_reason: string | null
+  created_at: number
+  updated_at: number
+}
+
 export interface Issue {
   id: number
   key: string

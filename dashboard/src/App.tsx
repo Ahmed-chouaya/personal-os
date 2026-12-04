@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Bot, FileText, KeyRound, Lightbulb, MessageSquare, Play, Plus, Settings as Cog, Timer, TriangleAlert } from 'lucide-react'
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { api, ago, type Action, type Job, type Proposal, type Status } from './api'
+import { api, ago, type Action, type Autopilot, type Job, type Proposal, type Status } from './api'
 import { rankNeeds, shortcutAllowed, type Need } from './logic'
 import { itemKeys } from './keys'
 import { Assistant, Column, GroupLabel, Header, ListItem, PAGES, Rail, SYSTEM } from './shell'
@@ -87,6 +87,7 @@ export default function App() {
   const inbox = useFetch<Job[]>('/inbox', tick)
   const jobs = useFetch<Job[]>('/jobs?limit=200', tick)
   const actions = useFetch<Action[]>('/actions', tick)
+  const paused = useFetch<Autopilot[]>('/autopilots?paused=1', tick)
   const [palette, setPalette] = useState<false | 'search' | 'ask'>(false)
   const [sheet, setSheet] = useState(false)
   const [singleKeys] = useState(() => { try { return localStorage.getItem('pos.singleKeys') !== 'off' } catch { return true } })
@@ -124,9 +125,9 @@ export default function App() {
   }, [nav, singleKeys])
 
   // Same ranking as the Needs you page, so the count, title and announcement always agree with it.
-  const needs = rankNeeds(pending.data ?? [], actions.data ?? [], jobs.data ?? [], inbox.data ?? [], Date.now() / 1000)
+  const needs = rankNeeds(pending.data ?? [], actions.data ?? [], jobs.data ?? [], inbox.data ?? [], paused.data ?? [], Date.now() / 1000)
   // Until every source has answered, the count is unknown: never claim "nothing needs you" early.
-  const needsReady = [pending, inbox, jobs, actions].every(f => f.data !== null || f.error !== null)
+  const needsReady = [pending, inbox, jobs, actions, paused].every(f => f.data !== null || f.error !== null)
   const counts = { total: needs.length, decide: needs.filter(n => n.group === 0).length, problems: needs.filter(n => n.group === 1).length, read: needs.filter(n => n.group === 2).length, ready: needsReady }
   const mainRef = useRef<HTMLElement>(null)
   // Moving to another page moves focus there, so Tab starts at the page, not at the rail.

@@ -118,6 +118,28 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await expect(screen.getByRole('button', 'Cancel')).toBeVisible()
   })
 
+  test('an agent run comments on its issue through pos', async ({ app }) => {
+    await call(app.baseUrl, '/settings', 'PUT', { model: 'sonnet' })
+    const studio = (await call(app.baseUrl, '/agents')).find((a: { slug: string }) => a.slug === 'studio')
+    const r = await call(app.baseUrl, '/issues', 'POST', { title: 'Pos run', description: 'POS_COMMENT', assignee: studio.id })
+    const d = await until(async () => {
+      const d = await call(app.baseUrl, `/issues/${r.id}`)
+      return d.issue.status === 'in_review' && d.comments.some((c: { source: string }) => c.source === 'agent') && d
+    }, 'the run to comment through pos')
+    const c = d.comments.find((x: { source: string }) => x.source === 'agent')
+    expect(c.body).toContain('progress from the run')
+    expect(c.author_run_id).toBe(d.runs.at(-1).id)
+  })
+
+  test('a paused autopilot shows in Needs you and turns back on', async ({ app, screen }) => {
+    const a = (await call(app.baseUrl, '/autopilots')).find((x: { kind: string }) => x.kind === 'career')
+    await call(app.baseUrl, `/autopilots/${a.id}`, 'PUT', { enabled: false, paused_reason: '5 failed runs in a row' })
+    await app.open('/#/home')
+    await expect(screen.getByRole('heading', 'career paused')).toBeVisible()
+    await screen.getByRole('button', 'Turn it back on').tap()
+    await until(async () => (await call(app.baseUrl, '/autopilots')).some((x: { id: number; enabled: number }) => x.id === a.id && x.enabled === 1), 'the autopilot to resume')
+  })
+
   test('a Studio issue renders its files; an image attaches to a post; symlinks are skipped', async ({ app, screen }) => {
     await call(app.baseUrl, '/settings', 'PUT', { model: 'sonnet' })
     const studio = (await call(app.baseUrl, '/agents')).find((a: { slug: string }) => a.slug === 'studio')

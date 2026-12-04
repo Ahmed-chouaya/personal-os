@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Inbox as InboxIcon } from 'lucide-react'
-import { ago, DEPARTMENT, type Issue, type Job } from '../api'
+import { Button } from '@/components/ui/button'
+import { ago, api, DEPARTMENT, type Issue, type Job } from '../api'
 import type { PageProps } from '../App'
 import { GROUPS, PROPOSAL_COPY, type Need } from '../logic'
 import { step, useListKeys } from '../keys'
@@ -22,6 +23,7 @@ const payloadLine = (p: NonNullable<Need['proposal']>) => String(p.payload.query
 export function needText(n: Need): { q: string; s: string; tone: 'needs' | 'bad' | 'run' } {
   if (n.proposal) return { q: payloadLine(n.proposal) || PROPOSAL_COPY[n.proposal.kind].q(n.proposal), s: `${KIND_LABEL[n.proposal.kind]?.(n.proposal) ?? n.proposal.kind}, from “${n.proposal.thread_title ?? 'chat'}”`, tone: 'needs' }
   if (n.action) return { q: n.action.state === 'missed' ? `A ${n.action.platform} post missed its time` : `Did your ${n.action.platform} post go out?`, s: n.action.text.slice(0, 90), tone: 'bad' }
+  if (n.autopilot) return { q: `${n.autopilot.kind} paused`, s: n.autopilot.paused_reason ?? 'Turn it back on when you are ready', tone: 'bad' }
   const j = n.job!
   if (n.kind === 'failed') return { q: `${j.title} failed`, s: friendlyError(j.error) || 'See the details for why', tone: 'bad' }
   return { q: j.title, s: DEPARTMENT[j.kind] ?? j.kind, tone: 'run' }
@@ -73,7 +75,13 @@ export default function Home({ tick, nav, status, needs, needsReady, assistant }
           <Kbd k="J" /><Kbd k="K" />
         </Header>
         <div className="flex-1 overflow-auto">
-          {!needsReady ? <div className="mx-auto grid max-w-[720px] gap-4 px-8 py-10" aria-busy="true"><Skeleton className="h-9 w-2/3" /><Skeleton className="h-28 w-full" /><Skeleton className="h-5 w-1/2" /></div> : !selected ? (
+          {!needsReady ? <div className="mx-auto grid max-w-[720px] gap-4 px-8 py-10" aria-busy="true"><Skeleton className="h-9 w-2/3" /><Skeleton className="h-28 w-full" /><Skeleton className="h-5 w-1/2" /></div> : selected?.autopilot ? (
+            <div className="mx-auto flex max-w-[720px] flex-col gap-4 px-8 py-8">
+              <h2 className="text-[28px] leading-9 font-semibold tracking-tight">{selected.autopilot.kind} paused</h2>
+              <p className="text-muted-foreground">{selected.autopilot.paused_reason}. It stopped itself so it cannot keep failing in the background.</p>
+              <div className="flex gap-2"><Button onClick={() => api(`/autopilots/${selected.autopilot!.id}/resume`, 'POST').then(() => location.reload())}>Turn it back on</Button><Button variant="outline" asChild><a href="#/settings/schedules">Schedules</a></Button></div>
+            </div>
+          ) : !selected ? (
             <div className="mx-auto flex max-w-xl flex-col items-start gap-6 px-8 py-16">
               <InboxIcon className="size-8 text-faint" />
               <div>

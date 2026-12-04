@@ -10,7 +10,8 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - The sidebar filters: Inbox (issues in review), Running (a run is queued or active), All issues, My issues (assigned to you). Agent names sit below.
   - **New issue:** a title, a brief the agent reads, and who it is for. Assigning an agent starts a run immediately.
   - **Issue page:** description, status, assignee and priority (changing any of them is one click), **Run**, the cost of its runs so far, and the activity: your comments, each run with its live steps and the agent's reply, the files it wrote, and status changes.
-  - **Comments** reach the next run, with up to 4 attachments each (images, PDFs, text and video), the newest 20 files in total.
+  - **Comments** reach the next run, with up to 4 attachments each (images, PDFs, text and video), the newest 20 files in total. A comment written by an agent run shows its name and model, never yours.
+  - **The agent's own tools:** a workspace run has `./pos comment "<text>"`, `./pos attach <file>` and `./pos status <todo|in_review|blocked|done>` for its issue, limited to 60 calls and 40 MB per run. It cannot cancel or act as you.
   - An issue whose private-context agent (the Chief of staff) ran becomes **private** for good; a workspace agent can never be assigned to it then. The issue page offers **Copy for the Studio**, which opens a fresh untainted issue with the same brief and starts the Studio on it.
   - The chat picks the agent: a workspace agent for anything that produces files, the Chief only for planning and writing, because it has no tools.
   - A finished run puts the issue **in review**; a failed one **blocks** it and offers Try again; cancelling restores the status it had.
@@ -50,7 +51,7 @@ The left rail switches pages. Most pages have a list column, a main view, and so
 - **Opportunities:** grouped as Testing now, New and Decided. Each one has a status (New, Testing, Worth it, Dropped) and notes. Open ones feed the weekly review.
 - **Settings:**
   - **General:** limits (pause threshold, daily runs, inbox cap), brief hour, late-post window, model for background jobs, projects folder, and single-key shortcuts on or off.
-  - **Schedules:** how often each department works, a **Run now** button for each, and research topics with Unpause.
+  - **Schedules:** one autopilot per department: how often, an optional agent to run it (otherwise the usual job), **Run now**, and **Turn it back on** when it paused itself. An autopilot pauses after 5 failed runs in a row and appears in Needs you; 0 days turns it off.
   - **Accounts and permissions:** connect any app through Composio and choose which read-only actions the chat may use.
   - **Goals and memory:** edit goals.md and memory.md.
 
@@ -111,8 +112,8 @@ The left rail switches pages. Most pages have a list column, a main view, and so
 - `model`: the model for background jobs: a Claude model, or an OpenCode `provider/model`. Chat picks its own model each message.
 - `kokoro_dir`: the folder of your local kokoro-tts project, used for studio narration. Empty means no narration.
 - `studio_timeout`: how long a studio run may take, in minutes (15 to 240, default 90). A run that hits the limit keeps whatever it had already put in `outputs/` as a partial result.
-- `every.brief`: daily brief, 1 = on, 0 = off.
-- `every.<kind>`: run that kind every N days, 0 = off. The kinds are `weekly_review`, `eng_review`, `drafts`, `github_profile`, `career`, `ideas` and `research` (research applies per topic).
+- `every.brief`: the brief autopilot's cadence (1 = on, 0 = off). The Schedules page edits the autopilots directly; these settings mirror them for compatibility.
+- `every.<kind>`: the autopilot's cadence for `weekly_review`, `eng_review`, `drafts`, `github_profile`, `career`, `ideas` and `research` (research applies per topic). 0 = off.
 
 ## Departments
 

@@ -45,8 +45,9 @@ pub fn usage_reason(c: &Connection, now: i64) -> Option<String> {
 }
 
 fn budget_reason(c: &Connection, now: i64) -> Option<String> {
+    // Counted at creation: an issue opened and cancelled before it starts still spent the budget (v5 §1).
     let started_today: i64 = c
-        .query_row("SELECT count(*) FROM jobs WHERE source='auto' AND started_at>=?1", [local_midnight(now)], |r| r.get(0))
+        .query_row("SELECT count(*) FROM jobs WHERE source='auto' AND kind!='agent_run' AND created_at>=?1", [local_midnight(now)], |r| r.get(0))
         .unwrap_or(0);
     let budget = setting_i64(c, "daily_auto_budget");
     if started_today >= budget {
@@ -56,7 +57,7 @@ fn budget_reason(c: &Connection, now: i64) -> Option<String> {
     // so older unscored results stay readable but no longer pause everything (work review finding 1).
     let waiting = c
         .query_row(
-            "SELECT count(*) FROM jobs WHERE state='succeeded' AND score IS NULL AND kind!='brief' AND source='auto' AND finished_at>=?1",
+            "SELECT count(*) FROM jobs WHERE state='succeeded' AND score IS NULL AND kind NOT IN ('brief','agent_run') AND source='auto' AND finished_at>=?1",
             [now - CAP_WINDOW_DAYS * 86400],
             |r| r.get::<_, i64>(0),
         )
@@ -75,7 +76,7 @@ pub const CAP_WINDOW_DAYS: i64 = 2;
 /// Unscored successful auto results from the last 7 days, brief excluded. These count toward the cap.
 pub fn inbox_count(c: &Connection, now: i64) -> i64 {
     c.query_row(
-        "SELECT count(*) FROM jobs WHERE state='succeeded' AND score IS NULL AND kind!='brief' AND source='auto' AND finished_at>=?1",
+        "SELECT count(*) FROM jobs WHERE state='succeeded' AND score IS NULL AND kind NOT IN ('brief','agent_run') AND source='auto' AND finished_at>=?1",
         [now - INBOX_DAYS * 86400],
         |r| r.get(0),
     )
@@ -190,58 +191,67 @@ pub fn department(kind: &str) -> &'static str {
 }
 
 fn every(c: &Connection, kind: &str) -> i64 {
-    setting_i64(c, &format!("every.{kind}"))
+    // A row owns the cadence; disabled (or 0) means never due. Fall back to settings only for a
+    // database that has no row at all.
+    match c.query_row("SELECT every_days, enabled FROM autopilots WHERE kind=?1", [kind], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+        Ok((d, e)) => if e == 1 { d } else { 0 },
+        Err(_) => setting_i64(c, &format!("every.{kind}")),
+    }
+}
+
+/// The brief's hour lives on its autopilot row (mirrored to brief_hour for legacy readers).
+fn brief_hour(c: &Connection) -> i64 {
+    c.query_row("SELECT hour FROM autopilots WHERE kind='brief'", [], |r| r.get(0)).unwrap_or_else(|_| setting_i64(c, "brief_hour"))
+}
+
+/// One kind's next due job (v5 §1), or None when its preconditions are unmet.
+pub fn candidate(c: &Connection, kind: &str, now: i64, goals: &str, projects_root: &Path, github_connected: &dyn Fn() -> bool) -> Option<Due> {
+    if every(c, kind) <= 0 {
+        return None;
+    }
+    match kind {
+        "brief" => brief_slot(now, brief_hour(c)).filter(|slot| !created_since(c, "brief", None, *slot)).map(|_| Due { kind: "brief", topic: None, title: format!("Brief — {}", fmt_ts(now)) }),
+        "weekly_review" => due_ok(c, "weekly_review", now).then(|| Due { kind: "weekly_review", topic: None, title: "Weekly review".into() }),
+        "eng_review" => due_ok(c, "eng_review", now).then(|| active_repo(projects_root, now - 7 * 86400)).flatten().map(|repo| {
+            let name = repo.file_name().unwrap_or_default().to_string_lossy().to_string();
+            Due { kind: "eng_review", title: format!("Engineering review: {name}"), topic: Some(repo.to_string_lossy().into()) }
+        }),
+        "drafts" => {
+            if !due_ok(c, "drafts", now) {
+                return None;
+            }
+            let since = last_created(c, "drafts", None).unwrap_or(now - every(c, "drafts") * 86400);
+            (!git_log(projects_root, since).is_empty()).then(|| Due { kind: "drafts", topic: None, title: "Post drafts".into() })
+        }
+        "github_profile" => (due_ok(c, "github_profile", now) && github_connected()).then(|| Due { kind: "github_profile", topic: None, title: "GitHub profile review".into() }),
+        "career" => due_ok(c, "career", now).then(|| Due { kind: "career", topic: None, title: "Career review".into() }),
+        "ideas" => due_ok(c, "ideas", now).then(|| Due { kind: "ideas", topic: None, title: "New ideas".into() }),
+        "research" => {
+            let e = every(c, "research");
+            parse_topics(goals)
+                .into_iter()
+                .filter(|t| !topic_paused(c, t))
+                .map(|t| (last_created(c, "research", Some(&t)), t))
+                .filter(|(last, _)| last.is_none_or(|l| now - l >= e * 86400))
+                .min_by_key(|(last, _)| last.unwrap_or(0))
+                .map(|(_, t)| Due { kind: "research", title: format!("Research: {t}"), topic: Some(t) })
+        }
+        _ => None,
+    }
+}
+
+fn due_ok(c: &Connection, kind: &str, now: i64) -> bool {
+    last_created(c, kind, None).is_none_or(|t| now - t >= every(c, kind) * 86400)
 }
 
 /// The next auto job that is due, in fixed order. `github_connected` gates the GitHub profile review.
 pub fn next_due(c: &Connection, now: i64, goals: &str, projects_root: &Path, github_connected: &dyn Fn() -> bool) -> Option<Due> {
-    if every(c, "brief") > 0 {
-        if let Some(slot) = brief_slot(now, setting_i64(c, "brief_hour")) {
-            if !created_since(c, "brief", None, slot) {
-                return Some(Due { kind: "brief", topic: None, title: format!("Brief — {}", fmt_ts(now)) });
-            }
+    for kind in ["brief", "weekly_review", "eng_review", "drafts", "github_profile", "career", "ideas", "research"] {
+        if let Some(d) = candidate(c, kind, now, goals, projects_root, github_connected) {
+            return Some(d);
         }
     }
-    let due = |kind: &str| {
-        let e = every(c, kind);
-        e > 0 && last_created(c, kind, None).is_none_or(|t| now - t >= e * 86400)
-    };
-    let simple = |kind: &'static str, title: &str| Some(Due { kind, topic: None, title: title.into() });
-    if due("weekly_review") {
-        return simple("weekly_review", "Weekly review");
-    }
-    if due("eng_review") {
-        if let Some(repo) = active_repo(projects_root, now - 7 * 86400) {
-            let name = repo.file_name().unwrap_or_default().to_string_lossy().to_string();
-            return Some(Due { kind: "eng_review", title: format!("Engineering review: {name}"), topic: Some(repo.to_string_lossy().into()) });
-        }
-    }
-    if due("drafts") {
-        let since = last_created(c, "drafts", None).unwrap_or(now - every(c, "drafts") * 86400);
-        if !git_log(projects_root, since).is_empty() {
-            return simple("drafts", "Post drafts");
-        }
-    }
-    if due("github_profile") && github_connected() {
-        return simple("github_profile", "GitHub profile review");
-    }
-    if due("career") {
-        return simple("career", "Career review");
-    }
-    if due("ideas") {
-        return simple("ideas", "New ideas");
-    }
-    let e = every(c, "research");
-    if e <= 0 {
-        return None;
-    }
-    parse_topics(goals)
-        .into_iter()
-        .filter(|t| !topic_paused(c, t))
-        .map(|t| (last_created(c, "research", Some(&t)), t))
-        .filter(|(last, _)| last.is_none_or(|l| now - l >= e * 86400))
-        .min_by_key(|(last, _)| last.unwrap_or(0))
-        .map(|(_, t)| Due { kind: "research", title: format!("Research: {t}"), topic: Some(t) })
+    None
 }
 
 /// The repo with the most commits by the author (git user.email) since `since`. Third-party clones are skipped.
@@ -597,10 +607,10 @@ mod tests {
     }
 
     fn only(c: &Connection, keep: &[&str]) {
-        for (k, _) in db::SETTINGS.iter().filter(|(k, _)| k.starts_with("every.")) {
-            if !keep.iter().any(|x| k.ends_with(x)) {
-                set_setting(c, k, "0").unwrap();
-            }
+        // v5: the autopilot rows own the cadence; settings only mirror outwards.
+        for k in crate::autopilots::KINDS {
+            let d = if keep.contains(k) { 7 } else { 0 };
+            c.execute("UPDATE autopilots SET every_days=?1, enabled=?2 WHERE kind=?3", params![d, (d > 0) as i64, k]).unwrap();
         }
     }
 
@@ -629,7 +639,7 @@ mod tests {
         only(&c, &[]);
         let now = local_midnight(db::now()) + 10 * 3600;
         assert!(next_due(&c, now, "## Research topics\n- A", Path::new("/nonexistent"), &|| true).is_none(), "all cadences 0 = idle");
-        set_setting(&c, "every.career", "14").unwrap();
+        c.execute("UPDATE autopilots SET every_days=14, enabled=1 WHERE kind='career'", []).unwrap();
         assert_eq!(next_due(&c, now, "", Path::new("/nonexistent"), &|| true).unwrap().kind, "career");
     }
 
@@ -639,12 +649,12 @@ mod tests {
         only(&c, &["brief"]);
         let empty = Path::new("/nonexistent");
         let now = local_midnight(db::now()) + 10 * 3600; // 10:00 today
-        set_setting(&c, "brief_hour", "8").unwrap();
+        c.execute("UPDATE autopilots SET hour=8 WHERE kind='brief'", []).unwrap();
         let d = next_due(&c, now, "", empty, &|| false).unwrap();
         assert_eq!(d.kind, "brief");
         let id = add_job(&c, "auto", "brief", None, &d.title, "", 5).unwrap();
         c.execute("UPDATE jobs SET state='failed', created_at=?1 WHERE id=?2", params![now, id]).unwrap();
-        assert!(next_due(&c, now + 60, "", empty, &|| false).is_none(), "failed brief must not loop");
+        assert!(next_due(&c, now + 60, "", empty, &|| false).is_none(), "failed brief must not loop: {:?}", next_due(&c, now + 60, "", empty, &|| false).map(|d| d.kind));
         // Before brief_hour nothing is due.
         let c2 = mem();
         only(&c2, &["brief"]);

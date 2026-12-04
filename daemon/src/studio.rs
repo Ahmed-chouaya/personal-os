@@ -184,6 +184,8 @@ pub fn prepare(data: &Path, c: &Connection, job: &db::Job, brief: &str, skills: 
     for d in ["inputs", "outputs", ".tmp", ".home"] {
         std::fs::create_dir_all(ws.join(d)).map_err(|e| e.to_string())?;
     }
+    // v5 phase 2: the agent's `pos` CLI lives in the workspace.
+    crate::pos::write_client(&ws).map_err(|e| format!("could not write the pos CLI: {e}"))?;
     let kokoro = PathBuf::from(db::setting(c, "kokoro_dir").trim());
     std::fs::write(ws.join("BRIEF.md"), brief).map_err(|e| e.to_string())?;
     std::fs::write(ws.join("voice.sh"), voice_sh(&kokoro)).map_err(|e| e.to_string())?;

@@ -69,6 +69,9 @@ pub async fn serve(app: Arc<App>) {
         .route("/issues/{id}/run", post(run_issue))
         .route("/issues/{id}/comments", post(add_issue_comment))
         .route("/issues/{id}/duplicate", post(duplicate_issue))
+        .route("/autopilots", get(list_autopilots))
+        .route("/autopilots/{id}", put(update_autopilot))
+        .route("/autopilots/{id}/resume", post(resume_autopilot))
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/{id}", put(update_agent))
         .route("/agents/{id}/delete", post(delete_agent))
@@ -368,7 +371,7 @@ async fn retry(State(app): S, Path(id): Path<i64>) -> R {
         app.notify();
         return Ok(Json(json!({"ok": true, "job_id": job})));
     }
-    let new = db::add_job(&c, &j.source, &j.kind, j.topic.as_deref(), &j.title, &j.prompt, j.priority).map_err(err)?;
+    let new = db::add_job(&c, if j.kind == "agent_run" { "user" } else { &j.source }, &j.kind, j.topic.as_deref(), &j.title, &j.prompt, j.priority).map_err(err)?;
     if let Some(t) = j.thread_id {
         let _ = c.execute("UPDATE jobs SET thread_id=?1 WHERE id=?2", params![t, new]);
     }
@@ -444,11 +447,16 @@ async fn cancel(State(app): S, Path(id): Path<i64>) -> R {
         return Ok(Json(json!({"ok": true, "note": "stopping"})));
     }
     let c = app.db.lock().unwrap();
+    let job = db::get_job(&c, id).map_err(err)?.ok_or(bad("no such job"))?;
     let n = c
         .execute("UPDATE jobs SET state='cancelled', finished_at=?1 WHERE id=?2 AND state='queued'", params![db::now(), id])
         .map_err(err)?;
     if n == 0 {
         return Err(bad("job is not queued or running"));
+    }
+    crate::autopilots::revoke(&c, id);
+    if job.source == "auto" {
+        crate::autopilots::finished(&c, &job, false);
     }
     db::event(&c, Some(id), "cancelled", "cancelled by user");
     drop(c);
@@ -1202,6 +1210,19 @@ async fn put_settings(State(app): S, Json(b): Json<HashMap<String, String>>) -> 
     for (k, v) in &b {
         db::set_setting(&c, k, v.trim()).map_err(err)?;
     }
+    // v5 phase 2: legacy `every.*` writers keep the autopilot cadence in step; enabled/paused stay put.
+    for (k, v) in &b {
+        if let Some(kind) = k.strip_prefix("every.") {
+            if let Ok(d) = v.trim().parse::<i64>() {
+                let _ = c.execute("UPDATE autopilots SET every_days=?1, updated_at=?2 WHERE kind=?3", params![d, db::now(), kind]);
+            }
+        }
+        if k == "brief_hour" {
+            if let Ok(h) = v.trim().parse::<i64>() {
+                let _ = c.execute("UPDATE autopilots SET hour=?1, updated_at=?2 WHERE kind='brief'", params![h, db::now()]);
+            }
+        }
+    }
     db::event(&c, None, "settings", &format!("updated {}", b.keys().cloned().collect::<Vec<_>>().join(", ")));
     drop(c);
     app.notify();
@@ -1434,6 +1455,70 @@ async fn run_issue(State(app): S, Path(id): Path<i64>) -> R {
     };
     app.notify();
     Ok(Json(json!({"job_id": job_id})))
+}
+
+/// v5 phase 2: the autopilots behind Settings → Schedules.
+async fn list_autopilots(State(app): S, Query(q): Query<HashMap<String, String>>) -> R {
+    let c = app.db.lock().unwrap();
+    let cond = if q.get("paused").is_some_and(|v| v == "1") { "enabled=0" } else { "1" };
+    Ok(Json(json!(crate::autopilots::list(&c, cond).map_err(err)?)))
+}
+
+async fn update_autopilot(State(app): S, Path(id): Path<i64>, Json(v): Json<Value>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        let a = crate::autopilots::get(&c, id).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such autopilot".to_string()))?;
+        let every = v.get("every_days").and_then(|x| x.as_i64()).unwrap_or(a.every_days);
+        if !(0..=365).contains(&every) {
+            return Err(bad("every_days must be 0 to 365"));
+        }
+        let hour = v.get("hour").and_then(|x| x.as_i64()).unwrap_or(a.hour);
+        if !(0..=23).contains(&hour) {
+            return Err(bad("hour must be 0 to 23"));
+        }
+        let mut enabled = v.get("enabled").and_then(|x| x.as_bool()).map(|b| b as i64).unwrap_or(a.enabled);
+        let agent = match v.get("agent_id") {
+            None => a.agent_id,
+            Some(Value::Null) => None,
+            Some(Value::Number(n)) => Some(n.as_i64().ok_or(bad("agent_id must be a number"))?),
+            Some(_) => return Err(bad("agent_id must be a number or null")),
+        };
+        if let Some(ag) = agent {
+            let agent = db::get_agent(&c, ag).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))?;
+            if agent.profile == "workspace" && !app.canary.lock().unwrap().ok {
+                return Err(conflict("Agent unavailable: the sandbox check failed".into()));
+            }
+        }
+        // 0 days means disabled; an explicit enable with 0 is refused.
+        if every == 0 {
+            enabled = 0;
+        }
+        // A pause reason can be stored with the state (the pause action and the e2e fixture use it).
+        let paused: Option<String> = match v.get("paused_reason") {
+            Some(Value::String(r)) => Some(r.clone()),
+            _ => a.paused_reason.clone(),
+        };
+        let paused = if enabled == 1 { None } else { paused };
+        c.execute("UPDATE autopilots SET every_days=?1, hour=?2, enabled=?3, agent_id=?4, paused_reason=?5, updated_at=?6 WHERE id=?7", params![every, hour, enabled, agent, paused, db::now(), id]).map_err(err)?;
+        // Legacy readers (sched::build_prompt) keep seeing the cadence.
+        let _ = db::set_setting(&c, &format!("every.{}", a.kind), &every.to_string());
+        if a.kind == "brief" {
+            let _ = db::set_setting(&c, "brief_hour", &hour.to_string());
+        }
+        db::event(&c, None, "autopilot", &format!("{}: every {} days, {}", a.kind, every, if enabled == 1 { "on" } else { "off" }));
+    }
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn resume_autopilot(State(app): S, Path(id): Path<i64>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        crate::autopilots::resume(&c, id, db::now()).map_err(err)?;
+        db::event(&c, None, "autopilot", &format!("autopilot #{id} turned back on"));
+    }
+    app.notify();
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]
