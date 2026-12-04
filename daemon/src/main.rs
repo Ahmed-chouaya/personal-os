@@ -1,6 +1,7 @@
 mod actions;
 mod api;
 mod autopilots;
+mod canary;
 mod chat;
 mod connectors;
 mod db;
@@ -28,7 +29,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, broadcast};
 
 /// Sandbox canary state (spec v5 §6): checked once per engine version, reset on restart.
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct Canary {
     pub version: Option<String>,
     pub ok: bool,
@@ -91,6 +92,11 @@ impl App {
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+}
+
+/// The canary's settings need the data folder; it runs before an App is in scope there.
+pub fn data_dir_for_canary() -> String {
+    std::env::var("POS_DATA_DIR").map(|d| d.to_string()).unwrap_or_else(|_| data_dir().to_string_lossy().to_string())
 }
 
 fn data_dir() -> PathBuf {
@@ -531,6 +537,28 @@ async fn worker(app: Arc<App>) {
             }
             prompt = brief.clone();
             let _ = c.execute("UPDATE jobs SET sent_prompt=?1 WHERE id=?2", params![prompt, job.id]);
+        }
+        // v5 §6: prove the Claude sandbox before the first workspace run of a version. The canary
+        // writes its own probes; a leak or a canary that did not run fails the run closed.
+        if workspace_run && !oc && studio::sandbox_on() && canary::enabled() {
+            let version = canary::version_of(&app.claude);
+            let checked = app.canary.lock().unwrap().clone();
+            let needs = version.as_deref().is_some_and(|v| checked.version.as_deref() != Some(v) || !checked.ok);
+            if needs {
+                let bin = app.claude.clone();
+                let data = app.data.clone();
+                let cache = studio::cache_dir();
+                let res = tokio::task::spawn_blocking(move || canary::check(&bin, &data, &cache)).await;
+                let res = res.unwrap_or_else(|e| Canary { version, ok: false, reason: format!("the canary crashed: {e}") });
+                let why = res.reason.clone();
+                *app.canary.lock().unwrap() = res.clone();
+                if !res.ok {
+                    *app.running.lock().unwrap() = None;
+                    finish(&app, &job, runner::Outcome::Crashed(format!("Agent unavailable: {why}"), runner::RunResult::default()));
+                    app.notify();
+                    continue;
+                }
+            }
         }
         // A fresh sandboxed workspace, or a plain failure before anything runs.
         let sandbox = if workspace_run {

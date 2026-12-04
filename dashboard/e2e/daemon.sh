@@ -8,7 +8,7 @@ DATA=$(mktemp -d "${TMPDIR:-/tmp}/posd-e2e.XXXXXX")
 # Projects live beside the data folder, never inside it (the daemon refuses that).
 REPOS=$(mktemp -d "${TMPDIR:-/tmp}/posd-projects.XXXXXX")
 trap 'rm -rf "$DATA" "$REPOS"' EXIT INT TERM
-export POS_E2E=1 POS_SANDBOX=off POS_PROJECTS_ROOT="$REPOS" POS_CACHE_DIR="$DATA/cache" POS_MIN_FREE_GB=0 POS_SCHEDULER=off POS_OPENCODE="$HERE/fakes/opencode" POS_DATA_DIR="$DATA" POS_PORT="$1" POS_CLAUDE="$HERE/fakes/claude" POS_COMPOSIO="$HERE/fakes/composio" POS_CURL="$HERE/fakes/curl" POS_FFPROBE="$HERE/fakes/ffprobe" POS_DASHBOARD="$ROOT/dashboard/dist"
+export POS_E2E=1 POS_SANDBOX=off POS_CANARY=off POS_PROJECTS_ROOT="$REPOS" POS_CACHE_DIR="$DATA/cache" POS_MIN_FREE_GB=0 POS_SCHEDULER=off POS_OPENCODE="$HERE/fakes/opencode" POS_DATA_DIR="$DATA" POS_PORT="$1" POS_CLAUDE="$HERE/fakes/claude" POS_COMPOSIO="$HERE/fakes/composio" POS_CURL="$HERE/fakes/curl" POS_FFPROBE="$HERE/fakes/ffprobe" POS_DASHBOARD="$ROOT/dashboard/dist"
 # No background work during tests: every schedule off.
 mkdir -p "$DATA" "$POS_PROJECTS_ROOT/hello"
 # A project a test can register: a real repo with one commit.
