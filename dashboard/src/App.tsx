@@ -58,6 +58,11 @@ function useLive() {
         // v5 §3: a run's steps stream in as {"type":"run","job_id","steps"}; merge by step id.
         try {
           const m = JSON.parse(String(ev.data))
+          // A typed change a page can patch (v5 events): it claims the event and no refetch happens.
+          if (m?.type === 'change' && typeof m.event === 'string' && m.event !== 'change') {
+            const ev = new CustomEvent('pos:event', { detail: m, cancelable: true })
+            if (!window.dispatchEvent(ev)) return
+          }
           if (m?.type === 'run' && typeof m.job_id === 'number' && Array.isArray(m.steps)) {
             setRunSteps(prev => {
               const cur = prev[m.job_id] ?? []

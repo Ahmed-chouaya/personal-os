@@ -503,6 +503,10 @@ async fn cancel(State(app): S, Path(id): Path<i64>) -> R {
         }
     }
     db::event(&c, Some(id), "cancelled", "cancelled by user");
+    app.publish("job", Some(id), json!({"state": "cancelled"}));
+    if let Some(issue) = job.issue_id {
+        app.publish("issue", Some(issue), json!({"run_state": "none"}));
+    }
     drop(c);
     app.notify();
     Ok(Json(json!({"ok": true})))
@@ -1810,6 +1814,7 @@ async fn create_issue(State(app): S, Json(b): Json<NewIssue>) -> R {
         };
         (id, job, warning)
     };
+    app.publish("issue", Some(id), json!({"status": "todo", "title": title, "run_state": if job_id.is_some() { "queued" } else { "none" }}));
     app.notify();
     Ok(Json(json!({"id": id, "job_id": job_id, "warning": warning})))
 }
@@ -1975,6 +1980,9 @@ async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
         }
         (job, warning)
     };
+    if let Ok(Some(after)) = db::get_issue(&app.db.lock().unwrap(), id) {
+        app.publish("issue", Some(id), json!({"status": after.status, "title": after.title, "run_state": if job_id.0.is_some() { "queued" } else { "none" }}));
+    }
     app.notify();
     Ok(Json(json!({"ok": true, "job_id": job_id.0, "warning": job_id.1})))
 }
@@ -2008,6 +2016,7 @@ async fn run_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
         }
         issues::enqueue_run_as(&c, id, "user", None, app.canary.lock().unwrap().ok, wake_at).map_err(conflict)?
     };
+    app.publish("issue", Some(id), json!({"run_state": "queued"}));
     app.notify();
     Ok(Json(json!({"job_id": job_id})))
 }
@@ -2252,7 +2261,7 @@ async fn refresh_project(State(app): S, Path(id): Path<i64>) -> R {
                 }
             }
         }
-        let _ = notify.send(());
+        let _ = notify.send(crate::Change { kind: "change".into(), id: None, data: None });
     });
     Ok(Json(json!({"ok": true})))
 }
@@ -2757,8 +2766,16 @@ async fn ws(State(app): S, up: WebSocketUpgrade) -> impl IntoResponse {
         loop {
             tokio::select! {
                 r = rx.recv() => match r {
-                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if socket.send(Message::Text(r#"{"type":"changed"}"#.into())).await.is_err() {
+                    Ok(e) => {
+                        // A typed event when there is one; the dashboard patches and claims it.
+                        let msg = json!({"type": "change", "event": e.kind, "id": e.id, "data": e.data});
+                        if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let msg = json!({"type": "change", "event": "change"});
+                        if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                             break;
                         }
                     }

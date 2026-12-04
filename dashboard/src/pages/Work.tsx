@@ -88,6 +88,24 @@ export default function Work({ tick, nav, param, status: _s, runSteps }: PagePro
   const [next, setNext] = useState<number | null>(null)
   const [err, setErr] = useState('')
   const [viewName, setViewName] = useState('')
+  const rowsRef = useRef<IssueRow[]>([])
+  const countsRef = useRef(counts)
+  useEffect(() => { rowsRef.current = rows }, [rows])
+  useEffect(() => { countsRef.current = counts }, [counts])
+  // Typed issue events patch the loaded list in place; the handler claims the event so the tab
+  // does not refetch every endpoint. The open detail and the board still use the tick.
+  useEffect(() => {
+    const on = (e: Event) => {
+      const d = (e as CustomEvent).detail as { event?: string; id?: number; data?: Partial<IssueRow> }
+      if (d?.event !== 'issue' || board || sel !== null || typeof d.id !== 'number') return
+      if (!rowsRef.current.some(r => r.id === d.id)) return
+      setRows(prev => prev.map(r => (r.id === d.id ? { ...r, ...d.data } : r)))
+      countsRef.current.reload?.()
+      e.preventDefault()
+    }
+    addEventListener('pos:event', on)
+    return () => removeEventListener('pos:event', on)
+  }, [board, sel])
   useEffect(() => { if (fromUrl !== null) { setSel(fromUrl); setCreating(false) } else { setSel(null) } }, [fromUrl])
   // #/work/inbox is the one way go.review asks for the Inbox filter (works mounted or not).
   useEffect(() => { if (param === 'inbox') { setBuiltin('inbox'); setViewId(null); setLabel('none'); setQ(''); setSel(null) } }, [param])

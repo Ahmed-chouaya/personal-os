@@ -36,10 +36,19 @@ pub struct Canary {
     pub reason: String,
 }
 
+/// A typed change pushed to every dashboard tab. `kind` is a domain ("issue", "job", …); a page
+/// that can patch its cached row claims the browser event, so the tab does not refetch everything.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Change {
+    pub kind: String,
+    pub id: Option<i64>,
+    pub data: Option<serde_json::Value>,
+}
+
 pub struct App {
     pub db: Db,
     pub data: PathBuf,
-    pub changed: broadcast::Sender<()>,
+    pub changed: broadcast::Sender<Change>,
     /// The running job and its cancel signal.
     pub running: Mutex<Option<(i64, Arc<Notify>)>>,
     pub claude: String,
@@ -56,6 +65,11 @@ pub struct App {
 }
 
 impl App {
+    /// A typed event alongside the generic change. The dashboard may patch instead of refetch.
+    pub fn publish(&self, kind: &str, id: Option<i64>, data: serde_json::Value) {
+        let _ = self.changed.send(Change { kind: kind.into(), id, data: Some(data) });
+    }
+
     /// The model catalog, probed at most every 10 minutes (or now, with `refresh`).
     pub async fn catalog(&self, refresh: bool) -> models::Catalog {
         let mut g = self.models.lock().await;
@@ -66,7 +80,7 @@ impl App {
     }
 
     pub fn notify(&self) {
-        let _ = self.changed.send(());
+        let _ = self.changed.send(Change { kind: "change".into(), id: None, data: None });
     }
     /// The two author-edited files: "goals" or "memory".
     pub fn file_path(&self, name: &str) -> PathBuf {
@@ -462,6 +476,7 @@ async fn worker(app: Arc<App>) {
             if job.private_context == Some(1) {
                 issues::taint(&c, issue.id);
             }
+            app.publish("issue", Some(issue.id), serde_json::json!({"run_state": "running", "status": "in_progress"}));
             // The comments' attachments, newest first, at most 20, freshly named in this job.
             match issues::pickup_attachments(&c, &app.data, issue.id, &dir) {
                 Ok(atts) => {
@@ -732,6 +747,12 @@ fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
     }
     if job.source == "auto" {
         autopilots::finished(&c, job, state == "succeeded");
+    }
+    app.publish("job", Some(job.id), serde_json::json!({"state": state}));
+    if let Some(iid) = job.issue_id {
+        if let Ok(Some(i)) = db::get_issue(&c, iid) {
+            app.publish("issue", Some(iid), serde_json::json!({"status": i.status, "run_state": "none"}));
+        }
     }
 }
 

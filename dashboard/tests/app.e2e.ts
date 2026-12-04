@@ -624,6 +624,18 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await browser.evaluate(() => { localStorage.removeItem('pos.shortcuts'); localStorage.removeItem('pos.singleKeys') })
   })
 
+  test('a typed issue event patches the Work list', async ({ app, screen }) => {
+    const all = await call(app.baseUrl, '/issues?limit=200')
+    const target = all.items.find((i: { status: string }) => i.status === 'todo') ?? all.items[0]
+    await app.open('/#/work')
+    await screen.getByRole('button', { name: /^All issues/ }).tap()
+    await expect(screen.getByText(target.title).first()).toBeVisible()
+    await call(app.baseUrl, `/issues/${target.id}`, 'PUT', { status: 'blocked' })
+    // The row text carries the status; the typed event patches it without a navigation.
+    await expect(screen.getByText(/blocked/).first()).toBeVisible()
+    await call(app.baseUrl, `/issues/${target.id}`, 'PUT', { status: target.status })
+  })
+
   test('the command palette searches, and Tab switches to asking the chat', async ({ app, screen, browser }) => {
     await app.open('/#/home')
     await browser.keyboard.press('Control+k')
