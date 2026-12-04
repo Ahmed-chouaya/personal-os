@@ -8,6 +8,10 @@ MODELS = {"data": [
 ]}
 PROVIDERS = {"data": [{"id": "testprov", "name": "Test Provider"}]}
 
+if sys.argv[1:2] == ["--version"]:
+    print("1.0.0-fake")
+    sys.exit(0)
+
 if sys.argv[1:2] == ["serve"]:
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):

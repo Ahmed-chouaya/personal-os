@@ -33,7 +33,7 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - **Review now** opens an issue and runs a workspace agent in a disposable copy of the branch's committed tree. The copy has no remote, no hooks and no credentials, so the agent can read the code but only hand back a patch in `outputs/`. Nothing is pushed.
   - **Refresh** updates the mirror from the source (a background action; the dashboard keeps working). **Remove** deletes the mirror; it is refused while an issue using it is still open.
   - A run on a project issue works in `repo/`, named with its commit in the brief. A **patch is code**: read it before you apply it.
-- **Help › System:** the earlier pages, unchanged: Overview (the map), Needs you (a ranked list of chat proposals, failures, results to score and runs waiting for review), the research Inbox, Jobs, Timeline and Opportunities.
+- **Help › System:** the earlier pages plus the new ones: Overview (the map), Needs you (a ranked list of chat proposals, failures, results to score and runs waiting for review), the research Inbox, Jobs, Timeline and Opportunities, **Docs** (the manual, Goals and Memory; Goals and Memory are editable, the manual is read-only) and **Analytics** (finished runs by local day, kind and agent, 7/30/90 days, with the API price if billed).
 - **Inbox:** three views. To review opens the first result by default.
   - **To review:** results in a reading view, plus one question: was this useful? Answering shapes later work, and a research topic pauses after three "not useful" in a row. Drafts have "Schedule this" and "Copy text".
   - **Posts:** every scheduled post. Click one to see its full text, time and platform, and cancel it there. States:
@@ -65,6 +65,7 @@ The left rail switches pages. Most pages have a list column, a main view, and so
 - **Settings:**
   - **General:** limits (pause threshold, daily runs, inbox cap, agent runs per issue and per agent per day), brief hour, late-post window, model for background jobs, and projects folder.
   - **Shortcuts:** every shortcut with its current key, **Change** (press the new chord or two keys), **Reset**, **Reset all**, and the single-key switch. Changes apply at once and stay in this browser; arrows and Esc are fixed.
+  - **Runtimes:** what the daemon can run: Claude Code and OpenCode (binary and version), the discovered models, the sandbox (enabled, the bwrap/socat paths and a real smoke test) and the data folder's free space. **Check again** starts the engines once and runs the smoke test; nothing here changes a setting.
   - **Schedules:** one autopilot per department: how often, an optional agent to run it (otherwise the usual job), **Run now**, and **Turn it back on** when it paused itself. An autopilot pauses after 5 failed runs in a row and appears in Needs you; 0 days turns it off. An Engineering review can name a **project** instead of your busiest repo, but only when it runs on an agent.
   - **Accounts and permissions:** connect any app through Composio and choose which read-only actions the chat may use.
   - **Goals and memory:** edit goals.md and memory.md.

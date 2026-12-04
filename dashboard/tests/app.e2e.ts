@@ -456,6 +456,30 @@ describe('Personal OS dashboard', { serial: true }, () => {
     expect(done.issue.status).toBe('in_review')
   })
 
+  test('docs read and edit, analytics counts, and runtimes probe', async ({ app, screen }) => {
+    // Docs: the manual is read-only; goals can be edited and saved.
+    await app.open('/#/docs')
+    await expect(screen.getByText('Personal OS manual').first()).toBeVisible()
+    await expect(screen.getByRole('button', { name: 'Edit' })).toBeHidden()
+    await screen.getByRole('button', { name: /^Goals/ }).tap()
+    await screen.getByRole('button', { name: 'Edit' }).tap()
+    await screen.getByLabel('Document text').fill('# Goals\n\nShip the personal OS.')
+    await screen.getByRole('button', { name: 'Save' }).tap()
+    await expect(screen.getByRole('status')).toContainText('Saved')
+    await app.open('/#/docs/goals')
+    await expect(screen.getByText('Ship the personal OS.')).toBeVisible()
+    // Analytics renders its totals from the suite's finished runs.
+    await app.open('/#/analytics')
+    await expect(screen.getByText('Runs').first()).toBeVisible()
+    await expect(screen.getByText('Runs per day').first()).toBeVisible()
+    // Runtimes probes the fake binaries for a version.
+    await app.open('/#/settings/runtimes')
+    await expect(screen.getByText('Claude Code').first()).toBeVisible()
+    await screen.getByRole('button', { name: 'Check again' }).tap()
+    await expect(screen.getByText('claude 2.1.335 (fake)').first()).toBeVisible()
+    await expect(screen.getByText(/bwrap runs with namespaces/).first()).toBeVisible()
+  })
+
   test('shortcuts rebind, refuse conflicts, and the old default dies', async ({ app, screen, browser }) => {
     // This suite is serial on one origin: start and end from the defaults.
     await app.open('/#/work')

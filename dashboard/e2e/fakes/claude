@@ -1,6 +1,7 @@
 #!/bin/sh
 # Fake Claude Code: replies depend on the prompt so tests are deterministic.
 # Model discovery sends an initialize control request and keeps stdin open: answer it at once.
+case "$*" in *--version*) echo "claude 2.1.335 (fake)"; exit 0;; esac
 IFS= read -r FIRST
 case "$FIRST" in
   *'"subtype":"initialize"'*)

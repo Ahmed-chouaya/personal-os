@@ -19,6 +19,8 @@ import Settings from './pages/Settings'
 import Work from './pages/Work'
 import Team from './pages/Team'
 import Projects from './pages/Projects'
+import Docs from './pages/Docs'
+import Analytics from './pages/Analytics'
 
 export type Nav = (path: string) => void
 export type RunStep = { id?: string; tool?: string; detail?: string; state?: string }
@@ -201,6 +203,8 @@ export default function App() {
             {page === 'work' && <Work {...props} />}
             {page === 'team' && <Team {...props} />}
             {page === 'projects' && <Projects {...props} />}
+            {page === 'docs' && <Docs {...props} />}
+            {page === 'analytics' && <Analytics {...props} />}
             {page === 'help' && <Help nav={nav} />}
             {page === 'overview' && <Overview {...props} />}
             {page === 'home' && <Home {...props} />}
@@ -244,6 +248,8 @@ function Help({ nav }: { nav: Nav }) {
     ['timeline', 'Timeline', 'Everything that happened'],
     ['opportunities', 'Opportunities', 'Ideas being validated'],
     ['settings', 'Settings', 'Limits, schedules, accounts, goals and memory'],
+    ['docs', 'Docs', 'The manual, your goals and memory'],
+    ['analytics', 'Analytics', 'Finished runs by day, kind and agent'],
   ]
   return (
     <>

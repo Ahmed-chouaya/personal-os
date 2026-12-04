@@ -5,14 +5,14 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { toast } from 'sonner'
 import { Textarea } from '@/components/ui/textarea'
-import { api, type Agent, type Autopilot, type Label, type Project, type Tool } from '../api'
+import { api, type Agent, type Autopilot, type Label, type Project, type Runtimes, type Tool } from '../api'
 import { ACTIONS, DEFAULTS, fromEvent, label, setBinding, setCapturing, setSingleKeys, text, useShortcuts, resetAll, resetBinding, type ActionId } from '../shortcuts'
 import type { PageProps } from '../App'
 import type { Catalog } from '../model-picker'
 import { appName, Column, Header, ListItem } from '../shell'
 import { Act, Dot, Kbd, Section, Segmented, useFetch, useOnline } from '../ui'
 
-const SECTIONS = [['general', 'General'], ['schedules', 'Schedules'], ['accounts', 'Accounts and permissions'], ['goals', 'Goals and memory'], ['labels', 'Labels'], ['shortcuts', 'Shortcuts']] as const
+const SECTIONS = [['general', 'General'], ['runtimes', 'Runtimes'], ['schedules', 'Schedules'], ['accounts', 'Accounts and permissions'], ['goals', 'Goals and memory'], ['labels', 'Labels'], ['shortcuts', 'Shortcuts']] as const
 
 export default function Settings({ tick, param, status }: PageProps) {
   const sec = SECTIONS.find(([id]) => id === param)?.[0] ?? 'general'
@@ -26,6 +26,7 @@ export default function Settings({ tick, param, status }: PageProps) {
         <div className="flex-1 overflow-auto"><div className="mx-auto max-w-3xl px-6 py-6">
           {sec === 'general' && <General tick={tick} />}
           {sec === 'schedules' && <Schedules tick={tick} topics={status?.topics ?? []} />}
+          {sec === 'runtimes' && <RuntimesPanel />}
           {sec === 'accounts' && <Accounts tick={tick} />}
           {sec === 'goals' && <Files />}
           {sec === 'labels' && <Labels />}
@@ -336,5 +337,26 @@ function Shortcuts() {
         </div>
       </div>
     )}
+  </>
+}
+
+/** Read-only engine/sandbox diagnostics. Check again runs the real probes once. */
+function RuntimesPanel() {
+  const f = useFetch<Runtimes>('/runtimes', 0)
+  const [busy, setBusy] = useState(false)
+  const recheck = () => { setBusy(true); api('/runtimes/recheck', 'POST').then(() => f.reload?.()).catch(e => toast.error('Check failed', { description: String(e.message ?? e) })).finally(() => setBusy(false)) }
+  const ver = (r?: { ok: boolean | null; version: string | null; error: string | null }) => !r ? 'not configured' : r.ok === null ? 'not checked' : r.ok ? r.version : `unavailable: ${r.error}`
+  return <>
+    <H2 lead="What the daemon can run right now. Check again starts the engines once (a few seconds) and runs a sandbox smoke test.">Runtimes</H2>
+    <Section f={f}>{() => <>
+      <Row q="Claude Code" hint={f.data!.claude.bin}><span className="text-sm tabular-nums">{ver(f.data!.claude.result)}</span></Row>
+      <Row q="OpenCode" hint={f.data!.opencode?.bin ?? 'not configured'}><span className="text-sm tabular-nums">{f.data!.opencode ? ver(f.data!.opencode.result) : 'not configured'}</span></Row>
+      <Row q="Models" hint={f.data!.models.probed_at === null ? 'not probed yet' : `probed ${f.data!.models.probed_at}s ago`}><span className="text-sm">{f.data!.models.count === null ? 'not probed' : `${f.data!.models.count} models · ${Object.entries(f.data!.models.engines ?? {}).map(([k, v]) => `${k} ${v}`).join(', ')}`}</span></Row>
+      <Row q="Sandbox" hint={`enabled: ${f.data!.sandbox.enabled ? 'yes' : 'no'}`}><span className="text-sm">{f.data!.sandbox.probe.probe === 'ok' ? 'bwrap runs with namespaces' : f.data!.sandbox.probe.probe === 'failed' ? 'bwrap failed' : 'not checked'}{f.data!.sandbox.canary.reason ? ` · last canary: ${f.data!.sandbox.canary.reason}` : ''}</span></Row>
+      <Row q="bwrap / socat" hint="the paths the sandbox uses"><span className="text-sm">{f.data!.sandbox.probe.bwrap ? `${f.data!.sandbox.probe.bwrap.path} ${f.data!.sandbox.probe.bwrap.exists ? 'present' : 'missing'}` : '—'} · {f.data!.sandbox.probe.socat ? `${f.data!.sandbox.probe.socat.path} ${f.data!.sandbox.probe.socat.exists ? 'present' : 'missing'}` : '—'}</span></Row>
+      <Row q="Data folder" hint={f.data!.data.dir}><span className="text-sm">{f.data!.data.free_bytes === null ? 'free space unknown' : `${(f.data!.data.free_bytes / 1e9).toFixed(1)} GB free`}</span></Row>
+      <div className="flex items-center gap-3 pt-4"><Act variant="default" onRun={async () => recheck()}>Check again</Act>{busy && <span className="text-sm text-muted-foreground">Checking…</span>}<span className="text-sm text-muted-foreground">{f.data!.checked_at ? `Checked ${new Date(f.data!.checked_at * 1000).toLocaleTimeString()}` : 'Not checked yet.'}</span></div>
+      <p className="pt-3 text-xs text-muted-foreground">The automatic sandbox canary is set by a run; this page's smoke test only proves bwrap works here.</p>
+    </>}</Section>
   </>
 }

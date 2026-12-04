@@ -66,6 +66,11 @@ pub async fn serve(app: Arc<App>) {
         .route("/topics/unpause", post(unpause))
         .route("/issues", get(list_issues).post(create_issue))
         .route("/issues/counts", get(issue_counts))
+        .route("/docs", get(list_docs))
+        .route("/docs/{name}", get(get_doc))
+        .route("/analytics", get(analytics))
+        .route("/runtimes", get(runtimes))
+        .route("/runtimes/recheck", post(recheck_runtimes))
         .route("/labels", get(list_labels).post(create_label))
         .route("/labels/{id}", put(update_label))
         .route("/labels/{id}/delete", post(delete_label))
@@ -1277,6 +1282,264 @@ fn issue_or_404(c: &rusqlite::Connection, id: i64) -> Result<db::Issue, (StatusC
     db::get_issue(c, id).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such issue".to_string()))
 }
 
+/// Runtimes diagnostics. The snapshot is cached for a minute so a page bound to the live tick never
+/// spawns `--version` repeatedly; only Check again probes.
+static RUNTIMES: std::sync::Mutex<Option<(std::time::Instant, Value)>> = std::sync::Mutex::new(None);
+
+fn probe_version(bin: &str) -> Value {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = match Command::new("/usr/bin/timeout")
+        .args(["5", bin, "--version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return json!({"ok": false, "version": null, "error": format!("could not run {bin}: {e}")}),
+    };
+    let mut out = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout.take(4096).read_to_string(&mut out);
+    }
+    let status = child.wait();
+    let text: String = out.lines().next().unwrap_or("").trim().chars().take(200).collect();
+    match status {
+        Ok(s) if s.success() && !text.is_empty() => json!({"ok": true, "version": text, "error": null}),
+        Ok(s) if s.code() == Some(124) => json!({"ok": false, "version": null, "error": "timed out after 5 s"}),
+        Ok(_) => json!({"ok": false, "version": null, "error": "does not answer --version"}),
+        Err(e) => json!({"ok": false, "version": null, "error": e.to_string()}),
+    }
+}
+
+fn sandbox_bins() -> (String, String) {
+    (
+        std::env::var("POS_BWRAP").unwrap_or_else(|_| "/usr/bin/bwrap".into()),
+        std::env::var("POS_SOCAT").unwrap_or_else(|_| "/usr/bin/socat".into()),
+    )
+}
+
+/// A real smoke test, not a canary claim: bwrap must run, unshare the network and execute true.
+fn sandbox_probe() -> Value {
+    use std::process::{Command, Stdio};
+    let (bwrap, socat) = sandbox_bins();
+    let bwrap_ok = Command::new("/usr/bin/timeout")
+        .args(["5", &bwrap, "--unshare-net", "--ro-bind", "/", "/", "/bin/true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    json!({
+        "probe": if bwrap_ok { "ok" } else { "failed" },
+        "bwrap": {"path": bwrap, "exists": std::path::Path::new(&bwrap).exists()},
+        "socat": {"path": socat, "exists": std::path::Path::new(&socat).exists()},
+        "note": "bwrap runs with --unshare-net; this checks the sandbox mechanics, not a full agent run"
+    })
+}
+
+async fn models_summary(app: &App) -> Value {
+    let g = app.models.lock().await;
+    match g.as_ref() {
+        None => json!({"probed_at": null, "count": null, "engines": null, "errors": []}),
+        Some((at, c)) => {
+            let mut engines = std::collections::BTreeMap::new();
+            for m in &c.models { *engines.entry(m.engine.clone()).or_insert(0) += 1; }
+            let errors: Vec<Value> = c.errors.keys().map(|k| json!(k)).collect();
+            json!({"probed_at": at.elapsed().as_secs(), "count": c.models.len(), "engines": engines, "errors": errors})
+        }
+    }
+}
+
+async fn runtimes_snapshot(app: &App, probe: bool) -> Value {
+    let (claude, opencode) = if probe {
+        let (c, o) = (app.claude.clone(), app.opencode.clone());
+        match tokio::task::spawn_blocking(move || (probe_version(&c), o.map(|o| probe_version(&o)))).await {
+            Ok(v) => v,
+            Err(_) => (json!({"ok": false, "version": null, "error": "probe failed"}), None),
+        }
+    } else {
+        (json!({"ok": null, "version": null, "error": null}), app.opencode.as_ref().map(|_| json!({"ok": null, "version": null, "error": null})))
+    };
+    let sandbox = if probe {
+        tokio::task::spawn_blocking(sandbox_probe).await.unwrap_or_else(|e| json!({"probe": format!("failed: {e}")}))
+    } else {
+        let (bwrap, socat) = sandbox_bins();
+        json!({"probe": "not run", "bwrap": {"path": bwrap, "exists": std::path::Path::new(&bwrap).exists()}, "socat": {"path": socat, "exists": std::path::Path::new(&socat).exists()}})
+    };
+    let can = app.canary.lock().unwrap().clone();
+    let free = tokio::task::spawn_blocking({ let p = app.data.clone(); move || crate::studio::free_bytes(&p) }).await.unwrap_or(None);
+    json!({
+        "checked_at": if probe { json!(db::now()) } else { json!(null) },
+        "claude": {"bin": app.claude, "result": claude},
+        "opencode": app.opencode.as_ref().map(|_| json!({"bin": app.opencode, "result": opencode})),
+        "models": models_summary(app).await,
+        "sandbox": {"enabled": crate::studio::sandbox_on(), "canary": {"ok": can.ok, "reason": can.reason, "version": can.version, "note": "the automatic canary is set by a run; the probe below is this page's check"}, "probe": sandbox},
+        "data": {"dir": app.data, "free_bytes": free}
+    })
+}
+
+async fn runtimes(State(app): S) -> R {
+    if let Some((at, v)) = RUNTIMES.lock().unwrap().as_ref() {
+        if at.elapsed().as_secs() < 60 {
+            return Ok(Json(v.clone()));
+        }
+    }
+    Ok(Json(runtimes_snapshot(&app, false).await))
+}
+
+async fn recheck_runtimes(State(app): S) -> R {
+    let v = runtimes_snapshot(&app, true).await;
+    *RUNTIMES.lock().unwrap() = Some((std::time::Instant::now(), v.clone()));
+    Ok(Json(v))
+}
+
+/// v5 analytics: a bounded, local-day view over finished jobs. No user string reaches SQL.
+async fn analytics(State(app): S, Query(q): Query<HashMap<String, String>>) -> R {
+    use chrono::{Datelike, Days, Local, TimeZone};
+    let days: i64 = match q.get("days").and_then(|d| d.parse::<i64>().ok()) {
+        Some(7) => 7,
+        Some(90) => 90,
+        _ => 30,
+    };
+    let today = Local::now().date_naive();
+    let first = today.checked_sub_days(Days::new((days - 1) as u64)).unwrap_or(today);
+    let start = Local.from_local_datetime(&first.and_hms_opt(0, 0, 0).unwrap()).single().map(|d| d.timestamp()).unwrap_or(0);
+    let end = db::now();
+    let c = app.db.lock().unwrap();
+    // One scan over the window; the aggregate and buckets are computed here so the numbers have
+    // exactly one definition (runs = succeeded + failed + cancelled).
+    struct Row { kind: String, state: String, ts: i64, cost: f64, agent: Option<i64> }
+    let rows: Vec<Row> = c
+        .prepare("SELECT kind, state, coalesce(finished_at, started_at, created_at), coalesce(cost_usd,0), agent_id
+                  FROM jobs WHERE state IN ('succeeded','failed','cancelled')
+                    AND coalesce(finished_at, started_at, created_at) BETWEEN ?1 AND ?2")
+        .and_then(|mut st| st.query_map(params![start, end], |r| Ok(Row { kind: r.get(0)?, state: r.get(1)?, ts: r.get(2)?, cost: r.get(3)?, agent: r.get(4)? }))?.collect())
+        .map_err(err)?;
+    let day_of = |ts: i64| Local.timestamp_opt(ts, 0).single().map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+    let mut buckets: Vec<Value> = (0..days)
+        .map(|i| {
+            let d = first.checked_add_days(Days::new(i as u64)).unwrap_or(first);
+            json!({"date": d.format("%Y-%m-%d").to_string(), "runs": 0, "succeeded": 0, "failed": 0, "cancelled": 0, "cost": 0.0})
+        })
+        .collect();
+    let mut idx = std::collections::HashMap::new();
+    for (i, b) in buckets.iter().enumerate() {
+        if let Some(d) = b["date"].as_str() { idx.insert(d.to_string(), i); }
+    }
+    let (mut ok, mut failed, mut cancelled, mut cost) = (0i64, 0i64, 0i64, 0f64);
+    let mut kinds: std::collections::BTreeMap<String, (i64, f64)> = Default::default();
+    let mut agents: std::collections::BTreeMap<i64, (i64, i64, i64, f64)> = Default::default();
+    for r in &rows {
+        if let Some(i) = idx.get(&day_of(r.ts)) {
+            let b = &mut buckets[*i];
+            b["runs"] = json!(b["runs"].as_i64().unwrap_or(0) + 1);
+            b[&r.state] = json!(b[&r.state].as_i64().unwrap_or(0) + 1);
+            b["cost"] = json!(b["cost"].as_f64().unwrap_or(0.0) + r.cost);
+        }
+        match r.state.as_str() { "succeeded" => ok += 1, "failed" => failed += 1, _ => cancelled += 1 }
+        cost += r.cost;
+        let k = kinds.entry(r.kind.clone()).or_default();
+        k.0 += 1;
+        k.1 += r.cost;
+        if r.kind == "agent_run" {
+            if let Some(a) = r.agent {
+                let e = agents.entry(a).or_default();
+                e.0 += 1;
+                e.3 += r.cost;
+                if r.state == "succeeded" { e.1 += 1 } else if r.state == "failed" { e.2 += 1 }
+            }
+        }
+    }
+    let names: std::collections::HashMap<i64, String> = db::agents(&c).map_err(err)?.into_iter().map(|a| (a.id, a.name)).collect();
+    let kind_rows: Vec<Value> = kinds.into_iter().map(|(k, (n, c0))| json!({"kind": k, "runs": n, "cost": c0})).collect();
+    let agent_rows: Vec<Value> = agents.into_iter().map(|(id, (n, s0, f0, c0))| json!({"agent_id": id, "name": names.get(&id).cloned().unwrap_or_else(|| "removed agent".into()), "runs": n, "succeeded": s0, "failed": f0, "cost": c0})).collect();
+    let opened: i64 = c.query_row("SELECT count(*) FROM issues WHERE created_at BETWEEN ?1 AND ?2", params![start, end], |r| r.get(0)).unwrap_or(0);
+    let done: i64 = c.query_row("SELECT count(*) FROM issues WHERE status='done' AND updated_at BETWEEN ?1 AND ?2", params![start, end], |r| r.get(0)).unwrap_or(0);
+    Ok(Json(json!({
+        "days": buckets,
+        "kinds": kind_rows,
+        "agents": agent_rows,
+        "totals": {"runs": ok + failed + cancelled, "succeeded": ok, "failed": failed, "cancelled": cancelled, "cost": cost, "issues_opened": opened, "issues_done": done}
+    })))
+}
+
+/// The three documents the Docs page may read. The name maps to an enum, never to a path segment.
+#[derive(Clone, Copy)]
+enum Doc { Goals, Memory, Manual }
+
+impl Doc {
+    fn parse(name: &str) -> Option<Doc> {
+        match name {
+            "goals" => Some(Doc::Goals),
+            "memory" => Some(Doc::Memory),
+            "manual" => Some(Doc::Manual),
+            _ => None,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self { Doc::Goals => "goals", Doc::Memory => "memory", Doc::Manual => "manual" }
+    }
+    fn title(self) -> &'static str {
+        match self { Doc::Goals => "Goals", Doc::Memory => "Memory", Doc::Manual => "Manual" }
+    }
+    fn editable(self) -> bool {
+        !matches!(self, Doc::Manual)
+    }
+}
+
+/// Read a doc without following a symlink; a missing goals/memory is an empty document.
+fn doc_text(app: &App, doc: Doc) -> Result<String, String> {
+    if let Doc::Manual = doc {
+        return Ok(crate::chat::MANUAL.to_string());
+    }
+    let p = app.file_path(doc.name());
+    match std::fs::symlink_metadata(&p) {
+        Ok(m) if m.file_type().is_file() && !m.file_type().is_symlink() => {
+            let text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
+            Ok(text.chars().take(200_000).collect())
+        }
+        Ok(_) => Err("that document is not a regular file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+async fn list_docs(State(app): S) -> R {
+    let docs = [Doc::Manual, Doc::Goals, Doc::Memory];
+    let rows: Vec<Value> = docs
+        .into_iter()
+        .map(|d| {
+            let (updated, size) = if let Doc::Manual = d {
+                (None, crate::chat::MANUAL.len() as u64)
+            } else {
+                std::fs::symlink_metadata(app.file_path(d.name()))
+                    .ok()
+                    .filter(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+                    .map(|m| {
+                        let secs = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|x| x.as_secs() as i64);
+                        (secs, m.len())
+                    })
+                    .unwrap_or((None, 0))
+            };
+            json!({"name": d.name(), "title": d.title(), "editable": d.editable(), "updated_at": updated, "size": size})
+        })
+        .collect();
+    Ok(Json(json!(rows)))
+}
+
+async fn get_doc(State(app): S, Path(name): Path<String>) -> R {
+    let doc = Doc::parse(&name).ok_or_else(|| (StatusCode::NOT_FOUND, "no such document".to_string()))?;
+    let text = doc_text(&app, doc).map_err(err)?;
+    Ok(Json(json!({"name": doc.name(), "title": doc.title(), "editable": doc.editable(), "text": text})))
+}
+
 async fn list_issues(State(app): S, Query(q): Query<HashMap<String, String>>) -> R {
     let f = issues::IssueFilter::from_query(&q).map_err(|e| bad(&e))?;
     let limit = match q.get("limit") {
@@ -2346,5 +2609,28 @@ mod tests {
         assert_eq!(check(&req("localhost:7878", "/api/ws", Some(("origin", "http://evil.com")))), Some("bad origin"));
         assert_eq!(check(&req("localhost:7878", "/api/ws", Some(("origin", "http://localhost:7878")))), None);
         assert_eq!(check(&req("localhost:7878", "/", None)), None, "dashboard page itself needs no header");
+    }
+}
+
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn version_probing_is_capped_and_never_panics() {
+        let dir = std::env::temp_dir().join(format!("posd-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake");
+        std::fs::write(&bin, "#!/bin/sh\necho v1.2.3\necho extra\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let v = probe_version(bin.to_str().unwrap());
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["version"], "v1.2.3");
+        let missing = probe_version("/nonexistent-binary-posd");
+        assert_eq!(missing["ok"], false);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -168,6 +168,23 @@ export type IssueRow = Issue & { labels: Label[] }
 
 export interface IssueCounts { all: number; open: number; inbox: number; running: number; you: number }
 
+export interface AnalyticsDay { date: string; runs: number; succeeded: number; failed: number; cancelled: number; cost: number }
+export interface Runtimes {
+  checked_at: number | null
+  claude: { bin: string; result: { ok: boolean | null; version: string | null; error: string | null } }
+  opencode: { bin: string; result: { ok: boolean | null; version: string | null; error: string | null } } | null
+  models: { probed_at: number | null; count: number | null; engines: Record<string, number> | null; errors: string[] }
+  sandbox: { enabled: boolean; canary: { ok: boolean; reason: string; version: string | null; note: string }; probe: { probe: string; bwrap?: { path: string; exists: boolean }; socat?: { path: string; exists: boolean } } }
+  data: { dir: string; free_bytes: number | null }
+}
+
+export interface Analytics {
+  days: AnalyticsDay[]
+  kinds: { kind: string; runs: number; cost: number }[]
+  agents: { agent_id: number; name: string; runs: number; succeeded: number; failed: number; cost: number }[]
+  totals: { runs: number; succeeded: number; failed: number; cancelled: number; cost: number; issues_opened: number; issues_done: number }
+}
+
 /** A saved view's filter: exactly the issue-list parameters the daemon accepts. */
 export interface ViewQuery { status?: string; assignee?: string | number; label?: number; run?: boolean; q?: string }
 export interface SavedView { id: number; name: string; query: ViewQuery; mode: 'list' | 'board'; position: number }

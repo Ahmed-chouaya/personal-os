@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowUp, Calendar, CircleHelp, GitBranch, Inbox, LayoutGrid, Lightbulb, ListTodo, Mail, MessageSquare, NotebookText, Play, Plus, Send, Settings, Timer, Users } from 'lucide-react'
+import { ArrowUp, Calendar, ChartColumn, CircleHelp, GitBranch, Inbox, LayoutGrid, Lightbulb, ListTodo, Mail, MessageSquare, NotebookText, Play, Plus, Send, Settings, Timer, Users } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
@@ -22,6 +22,8 @@ export const SYSTEM = [
   { id: 'jobs', label: 'Jobs', icon: Play },
   { id: 'timeline', label: 'Timeline', icon: Timer },
   { id: 'opportunities', label: 'Opportunities', icon: Lightbulb },
+  { id: 'docs', label: 'Docs', icon: NotebookText },
+  { id: 'analytics', label: 'Analytics', icon: ChartColumn },
 ] as const
 
 export function Rail({ page, needs }: { page: string; needs: number }) {
