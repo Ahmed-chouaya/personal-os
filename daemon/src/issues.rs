@@ -2,7 +2,6 @@
 //! The rules that must hold no matter what a prompt says live here, in Rust.
 use crate::{db, uploads};
 use rusqlite::{Connection, params};
-use serde_json::Value;
 use std::path::Path;
 
 pub const STATUSES: &[&str] = &["todo", "in_progress", "in_review", "blocked", "done", "cancelled"];

@@ -103,22 +103,6 @@ pub fn settings(ws: &Path, plugin: &Path, kokoro: &Path, node: Option<&Path>, ui
     })
 }
 
-pub fn brief(text: &str, public_profile: &str) -> String {
-    let profile = if public_profile.trim().is_empty() { "(not set)" } else { public_profile.trim() };
-    format!(
-        "# Studio brief\n\n{text}\n\n## Who this is for (public profile)\n\n{profile}\n\n\
-         ## How to work (you are running headless; nobody can answer questions)\n\
-         - Work autonomously from start to finish. Ask no questions, use no subagents, start no preview or dev servers.\n\
-         - Files from the author are in `inputs/` (it may be empty).\n\
-         - Narration: only with `./voice.sh \"<text>\" outputs/voice.wav`. Do not use any other text-to-speech.\n\
-         - There is no general internet access: do not install packages. Use your skills; the motion kit is at `$MOTION_KIT` and Remotion at `$REMOTION_TOOLCHAIN`.\n\
-         - As soon as you have a working version of the main deliverable, copy it into `outputs/`; keep improving it and overwrite it as you go. Never leave the only copy outside `outputs/` (a run that takes too long is stopped, and only `outputs/` is kept).\n\
-         - Before finishing, look at your result: extract frames with ffmpeg, view them with the Read tool, and fix what looks wrong.\n\
-         - Put the final files for the author in `outputs/` (videos as H.264 MP4, images as PNG). Nothing else goes there.\n\
-         - End with a two-line summary of what you made.\n"
-    )
-}
-
 fn voice_sh(kokoro: &Path) -> String {
     if kokoro.as_os_str().is_empty() {
         return "#!/bin/sh\necho 'Narration is not set up: the author has not set kokoro_dir in Settings.' >&2\nexit 1\n".into();
@@ -427,7 +411,7 @@ pub(crate) mod tests {
         let c = db::mem();
         let id = db::add_job(&c, "user", "studio", None, "canary", "make a poster", 0).unwrap();
         let job = db::get_job(&c, id).unwrap().unwrap();
-        let brief = brief("make a poster", "the author");
+        let brief = "# Studio brief\n\nmake a poster\n\n- As soon as you have a working version, copy it into `outputs/`.";
         let skills = vec!["demo".to_string()];
         // OpenCode: skills land in .opencode/skills, no Claude plugin or settings, no proxy.
         let oc = prepare(&data, &c, &job, &brief, &skills, true).unwrap();

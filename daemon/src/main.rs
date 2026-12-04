@@ -113,6 +113,14 @@ async fn serve(data: PathBuf) {
     // Recovery before the workspace sweep: a run that finished just before a crash still has its files.
     db::recover(&c, &data).expect("recover jobs");
     studio::sweep();
+    // v5 fold: the studio card is replaced by issues for the built-in Studio agent (spec §8).
+    {
+        let n = c.execute("UPDATE proposals SET state='dismissed', reason='Replaced by issues; ask again' WHERE kind='studio' AND state='pending'", []).unwrap_or(0);
+        let m = c.execute("UPDATE jobs SET state='failed', error='Replaced by issues; ask again', finished_at=?1 WHERE kind='studio' AND state='queued'", [db::now()]).unwrap_or(0);
+        if n + m > 0 {
+            db::event(&c, None, "studio_folded", &format!("{n} studio card(s) replaced by issues, {m} queued studio job(s) stopped"));
+        }
+    }
     db::event(&c, None, "daemon", "started");
     actions::recover(&c);
     for (name, template) in [("goals.md", sched::GOALS_TEMPLATE), ("memory.md", sched::MEMORY_TEMPLATE)] {
@@ -219,7 +227,8 @@ async fn worker(app: Arc<App>) {
                         Some(chat::prompt(&c, &job, &cx))
                     }
                     "creative" => Some(chat::creative_prompt(&job.prompt)),
-                    "studio" => Some("Read BRIEF.md in your working folder and make what it describes.".to_string()),
+                    // v5 fold: studio jobs are history only; queued ones were failed at startup.
+                    "studio" => None,
                     // v5: the real brief is built at run time from the issue, comments and agent; the
                     // picker only needs a placeholder to update sent_prompt with.
                     "agent_run" => Some(job.prompt.clone()),
@@ -316,8 +325,8 @@ async fn worker(app: Arc<App>) {
             issue_ctx = Some((issue, agent));
         }
 
-        // Runs that need the workspace sandbox: studio, and agent runs with the workspace profile.
-        let workspace_run = job.kind == "studio" || (job.kind == "agent_run" && job.profile.as_deref() == Some("workspace"));
+        // Runs that need the workspace sandbox: agent runs with the workspace profile.
+        let workspace_run = job.kind == "agent_run" && job.profile.as_deref() == Some("workspace");
         // Model gates before any workspace is prepared (spec v4.6 §5): no wasted auth copy.
         // The provider gate is part of the sandbox stack (the allowlist only covers OpenCode
         // providers), so it is skipped under the e2e gate like everything else in ocsandbox.
@@ -351,13 +360,11 @@ async fn worker(app: Arc<App>) {
                     let public = sched::section(&app.goals(), "Public profile");
                     (issues::brief(&c, issue, agent, &public, private.as_deref()), issues::expand_skills(agent, &studio::enabled_skill_slugs(&app.data)))
                 }
-                None => (studio::brief(&job.prompt, &sched::section(&app.goals(), "Public profile")), studio::enabled_skill_slugs(&app.data)),
+                None => (String::new(), Vec::new()),
             };
-            // An agent run gets the whole brief on stdin (spec §2.3); a studio run reads BRIEF.md.
-            if job.kind == "agent_run" {
-                prompt = brief.clone();
-                let _ = c.execute("UPDATE jobs SET sent_prompt=?1 WHERE id=?2", params![prompt, job.id]);
-            }
+            // An agent run gets the whole brief on stdin (spec §2.3).
+            prompt = brief.clone();
+            let _ = c.execute("UPDATE jobs SET sent_prompt=?1 WHERE id=?2", params![prompt, job.id]);
             match studio::prepare(&app.data, &c, &job, &brief, &skills, oc) {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -482,7 +489,7 @@ fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
         }
         // A studio run that hit the wall keeps whatever it had published to outputs/ (v4.6): the
         // workspace is about to be deleted, so salvage the partial cut instead of losing the run.
-        Crashed(e, r) if workspace_run_job(job) && r.timed_out => {
+        Crashed(e, r) if job.kind == "agent_run" && r.timed_out => {
             let names = studio::collect(&app.data, &c, job.id, &studio::workspace(job.id));
             if names.is_empty() {
                 ("failed", format!("{e}. Try again with a longer Studio time limit in Settings, or pick a stronger model."))
@@ -499,11 +506,6 @@ fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
     if job.kind == "agent_run" {
         issues::finish_run(&c, job, state);
     }
-}
-
-/// Studio and agent runs with the workspace profile: the sandboxed kinds.
-fn workspace_run_job(job: &db::Job) -> bool {
-    job.kind == "studio" || (job.kind == "agent_run" && job.profile.as_deref() == Some("workspace"))
 }
 
 /// Chat replies become proposal cards; creatives become PNGs.
@@ -530,16 +532,6 @@ fn after_success(app: &App, c: &rusqlite::Connection, job: &db::Job, output: &st
             }
             for e in errs {
                 db::event(c, Some(job.id), "proposal_rejected", &e);
-            }
-        }
-        "studio" => {
-            let names = studio::collect(&app.data, c, job.id, &studio::workspace(job.id));
-            if names.is_empty() {
-                let msg = "The studio job finished without writing any files to outputs/";
-                let _ = c.execute("UPDATE jobs SET state='failed', error=?1 WHERE id=?2", params![msg, job.id]);
-                db::event(c, Some(job.id), "failed", msg);
-            } else {
-                db::event(c, Some(job.id), "deliverables", &names.join(", "));
             }
         }
         // A workspace agent run may legitimately write no files (spec §2.4); any it did write are kept.

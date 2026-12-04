@@ -177,7 +177,7 @@ async fn job(State(app): S, Path(id): Path<i64>) -> R {
 }
 
 /// Kinds that may be retried. Chat turns and account reads are not: the author re-asks instead.
-const RETRYABLE: &[&str] = &["task", "creative", "studio", "brief", "weekly_review", "eng_review", "drafts", "github_profile", "career", "ideas", "research", "agent_run"];
+const RETRYABLE: &[&str] = &["task", "creative", "brief", "weekly_review", "eng_review", "drafts", "github_profile", "career", "ideas", "research", "agent_run"];
 
 #[derive(Deserialize)]
 struct ChatReq {
@@ -903,6 +903,9 @@ async fn accept(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
             db::add_thread_job(&c, thread, "creative", &format!("Creative: {}", short(&b)), &b, 1).map(Some).map_err(|e| e.to_string())
         }
         "studio" => {
+            return Err(bad("Studio cards are replaced by issues; ask the chat again"));
+        }
+        "unused_studio" => {
             let b = s("brief");
             let c = app.db.lock().unwrap();
             // The files and the model/effort pick of the message that led to this card go to the
@@ -1524,13 +1527,16 @@ async fn agent_fields(app: &App, v: &Value, existing: Option<&db::Agent>) -> Res
         return Err(bad("the instructions are too long"));
     }
     let emoji = s("emoji").or_else(|| existing.map(|a| a.emoji.clone())).unwrap_or_default();
+    // An absent field is unchanged; an explicit null clears it (the form can go back to the setting).
     let model = match v.get("model") {
-        Some(Value::Null) | None => existing.and_then(|a| a.model.clone()),
+        None => existing.and_then(|a| a.model.clone()),
+        Some(Value::Null) => None,
         Some(Value::String(m)) => Some(m.clone()),
         _ => return Err(bad("model must be text or null")),
     };
     let effort = match v.get("effort") {
-        Some(Value::Null) | None => existing.and_then(|a| a.effort.clone()),
+        None => existing.and_then(|a| a.effort.clone()),
+        Some(Value::Null) => None,
         Some(Value::String(e)) => Some(e.clone()),
         _ => return Err(bad("effort must be text or null")),
     };

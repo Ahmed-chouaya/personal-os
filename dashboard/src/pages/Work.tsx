@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { CheckCircle2, Plus, Play, RotateCcw, Paperclip } from 'lucide-react'
+import { Plus, Play, RotateCcw, Paperclip } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
-import { api, ago, type Agent, type Comment, type Issue, type IssueDetail, type Job, type Deliverable, type LogEvent } from '../api'
+import { api, ago, type Agent, type Comment, type Issue, type IssueDetail, type Job, type LogEvent } from '../api'
+import { Deliverables } from '../parts'
 import type { PageProps } from '../App'
 import { Column, GroupLabel, Header, ListItem } from '../shell'
 import { Dot, Empty, Section, friendlyError, useFetch } from '../ui'
@@ -211,8 +212,8 @@ function Timeline({ detail, runSteps, nav: _nav }: { detail: IssueDetail; runSte
       ),
     })
   }
-  for (const d of detail.deliverables as Deliverable[]) {
-    rows.push({ ts: d.created_at ?? 0, node: <div key={`d${d.id}`} className="flex items-center gap-2 text-sm"><CheckCircle2 className="size-4 text-ok" /><a className="underline" href={`/deliverables/${d.id}`} target="_blank" rel="noreferrer">{d.name}</a><span className="text-xs text-muted-foreground">{Math.round(d.size / 1024)} KB</span></div> })
+  if (detail.deliverables.length > 0) {
+    rows.push({ ts: detail.deliverables[0].created_at ?? 0, node: <Deliverables key="deliverables" items={detail.deliverables} jobId={detail.issue.last_run_id ?? 0} /> })
   }
   for (const e of detail.events) {
     if (e.kind === 'comment' || e.kind === 'created' || e.kind === 'queued') continue
