@@ -288,6 +288,23 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await expect(screen.getByRole('link', { name: 'test.png' }).first()).toBeVisible()
   })
 
+  test('a studio video becomes a LinkedIn video post, and only for LinkedIn', async ({ app, screen }) => {
+    const t = await call(app.baseUrl, '/threads', 'POST', {})
+    await call(app.baseUrl, `/threads/${t.id}/messages`, 'POST', { text: 'MAKE_A_VIDEO promo for Forge' })
+    const p = await until(async () => (await call(app.baseUrl, '/proposals?state=pending')).find((x: { kind: string }) => x.kind === 'studio'), 'studio proposal')
+    await call(app.baseUrl, `/proposals/${p.id}/accept`, 'POST')
+    const d = await until(async () => (await call(app.baseUrl, `/threads/${t.id}`)).deliverables?.find((x: { mime: string }) => x.mime === 'video/mp4'), 'the studio video')
+    // Video is LinkedIn-only.
+    const refused = await fetch(`${app.baseUrl}/api/actions`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ platform: 'x', text: 'nope', run_at: Math.floor(Date.now() / 1000), deliverable_id: d.id, kind: 'video' }) })
+    expect(refused.status).toBe(400)
+    const a = await call(app.baseUrl, '/actions', 'POST', { platform: 'linkedin', text: 'A promo for Forge.', run_at: Math.floor(Date.now() / 1000), deliverable_id: d.id, kind: 'video' })
+    const done = await until(async () => (await call(app.baseUrl, '/actions')).find((x: { id: number; state: string }) => x.id === a.id && x.state === 'done'), 'the video post to finish', 45_000)
+    expect(done.result).toContain('urn:li:share:video-1')
+    expect(done.kind).toBe('video')
+    await app.open('/#/inbox/posts')
+    await expect(screen.getByText('A promo for Forge.')).toBeVisible()
+  })
+
   test('a failed agent run blocks the issue and offers Try again; a chat card creates an issue', async ({ app, screen }) => {
     await call(app.baseUrl, '/settings', 'PUT', { model: 'sonnet' })
     const agents = await call(app.baseUrl, '/agents')

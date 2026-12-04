@@ -122,6 +122,13 @@ fn migrate(c: &Connection) {
     let _ = c.execute("ALTER TABLE jobs ADD COLUMN attachments TEXT", []);
     // v4.4: a studio file attached to a post.
     let _ = c.execute("ALTER TABLE actions ADD COLUMN deliverable_id INTEGER", []);
+    // v4.8: action kinds, the persisted pipeline step, and the approved LinkedIn owner.
+    let _ = c.execute("ALTER TABLE actions ADD COLUMN kind TEXT", []);
+    let _ = c.execute("ALTER TABLE actions ADD COLUMN step TEXT", []);
+    let _ = c.execute("ALTER TABLE actions ADD COLUMN owner_urn TEXT", []);
+    // Backfill: rows with a studio file were images; everything else was text. Explicit, once.
+    let _ = c.execute("UPDATE actions SET kind='image' WHERE kind IS NULL AND (deliverable_id IS NOT NULL OR creative_job_id IS NOT NULL)", []);
+    let _ = c.execute("UPDATE actions SET kind='text' WHERE kind IS NULL", []);
     // v5 phase 1: a run is a job; its issue, agent and the permissions copied at queue time.
     let _ = c.execute("ALTER TABLE jobs ADD COLUMN issue_id INTEGER", []);
     let _ = c.execute("ALTER TABLE jobs ADD COLUMN agent_id INTEGER", []);

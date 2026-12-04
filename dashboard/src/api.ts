@@ -76,6 +76,12 @@ export interface Action {
   executed_at: number | null
   creative_job_id: number | null
   deliverable_id?: number | null
+  /** v4.8: the action kind and the attached file's facts. */
+  kind?: 'text' | 'image' | 'video' | null
+  step?: string | null
+  deliverable_mime?: string | null
+  deliverable_name?: string | null
+  deliverable_size?: number | null
 }
 
 export interface Opportunity {

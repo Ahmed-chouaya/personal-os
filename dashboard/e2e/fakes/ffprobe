@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fake ffprobe for e2e: a 2-second clip.
+echo 2.0

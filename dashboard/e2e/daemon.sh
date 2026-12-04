@@ -6,7 +6,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 DATA=$(mktemp -d "${TMPDIR:-/tmp}/posd-e2e.XXXXXX")
 trap 'rm -rf "$DATA"' EXIT INT TERM
-export POS_E2E=1 POS_SANDBOX=off POS_CACHE_DIR="$DATA/cache" POS_MIN_FREE_GB=0 POS_SCHEDULER=off POS_OPENCODE="$HERE/fakes/opencode" POS_DATA_DIR="$DATA" POS_PORT="$1" POS_CLAUDE="$HERE/fakes/claude" POS_COMPOSIO="$HERE/fakes/composio" POS_DASHBOARD="$ROOT/dashboard/dist"
+export POS_E2E=1 POS_SANDBOX=off POS_CACHE_DIR="$DATA/cache" POS_MIN_FREE_GB=0 POS_SCHEDULER=off POS_OPENCODE="$HERE/fakes/opencode" POS_DATA_DIR="$DATA" POS_PORT="$1" POS_CLAUDE="$HERE/fakes/claude" POS_COMPOSIO="$HERE/fakes/composio" POS_CURL="$HERE/fakes/curl" POS_FFPROBE="$HERE/fakes/ffprobe" POS_DASHBOARD="$ROOT/dashboard/dist"
 # No background work during tests: every schedule off.
 mkdir -p "$DATA"
 "$ROOT/daemon/target/debug/posd" serve &

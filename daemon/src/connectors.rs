@@ -1,6 +1,8 @@
 //! Outside accounts through the Composio CLI (already logged in by the author).
-//! Only this module calls `composio`, and only for slugs on the lists below. Agents never can.
+//! Only this module calls `composio`, and only for the slugs below and the LinkedIn video endpoints
+//! baked into `video_init`/`video_finalize` (v4.8). Agents never can.
 use serde_json::{Value, json};
+use std::path::Path;
 use std::process::Command;
 
 /// Always shown in Accounts; any other connected toolkit is listed too.
@@ -16,9 +18,10 @@ pub const READ: &[&str] = &[
     "GOOGLECALENDAR_EVENTS_LIST_ALL_CALENDARS",
     "GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER",
     "LINKEDIN_GET_MY_INFO",
+    "LINKEDIN_GET_VIDEOS", // v4.8: the upload's processing status
 ];
 /// Approval required: only the action executor, only for an action the author approved.
-pub const POST: &[&str] = &["LINKEDIN_CREATE_LINKED_IN_POST", "TWITTER_CREATION_OF_A_POST", "REDDIT_CREATE_REDDIT_POST"];
+pub const POST: &[&str] = &["LINKEDIN_CREATE_LINKED_IN_POST", "LINKEDIN_CREATE_VIDEO_POST", "TWITTER_CREATION_OF_A_POST", "REDDIT_CREATE_REDDIT_POST"];
 
 /// Permission check. Anything unlisted is restricted.
 fn check(slug: &str, list: &[&str]) -> Result<(), String> {
@@ -104,6 +107,123 @@ pub fn post(slug: &str, args: &Value) -> Result<Value, PostError> {
         Ok(v) if v["successful"].as_bool() == Some(false) => Err(PostError::Failed(v["error"].as_str().unwrap_or("rejected").to_string())),
         Ok(v) => Err(PostError::Unknown(v.to_string().chars().take(300).collect())),
     }
+}
+
+// ---- v4.8: LinkedIn video posting ----
+
+/// The LinkedIn API version. `202601` (the newest) denies /rest/videos; the spike proved 202611.
+/// When LinkedIn rotates it, init fails with NONEXISTENT_VERSION naming this constant.
+pub const LINKEDIN_VERSION: &str = "202611";
+const LINKEDIN_VIDEOS: &str = "https://api.linkedin.com/rest/videos";
+
+/// A person URN this daemon may upload as. Organization pages are out of scope.
+pub fn valid_owner(urn: &str) -> bool {
+    urn.strip_prefix("urn:li:person:").is_some_and(|id| (1..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+/// The pre-signed upload target: https, LinkedIn's own host, no userinfo or port, under /dms-uploads/.
+/// A URL that fails any of these is refused before a byte leaves the machine.
+pub fn valid_upload_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    if rest.contains('@') || rest.starts_with('[') {
+        return false;
+    }
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host_ok = (host == "linkedin.com" || host.ends_with(".linkedin.com")) && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    host_ok && !host.contains(':') && path.starts_with("dms-uploads/")
+}
+
+/// One `composio proxy` call to the videos endpoint. The method, URL and headers are baked in:
+/// no caller supplies a URL, so `proxy` cannot be steered into arbitrary authenticated REST.
+fn proxy_videos(secs: u32, action: &str, body: &Value) -> Result<Option<Value>, String> {
+    if action != "initializeUpload" && action != "finalizeUpload" {
+        return Err("refused a LinkedIn action outside the video endpoints".into());
+    }
+    let url = format!("{LINKEDIN_VIDEOS}?action={action}");
+    let ver = format!("LinkedIn-Version: {LINKEDIN_VERSION}");
+    let data = body.to_string();
+    let out = Command::new("timeout")
+        .args([&secs.to_string(), &bin(), "proxy", &url, "--toolkit", "linkedin", "-X", "POST", "-H", "X-Restli-Protocol-Version: 2.0.0", "-H", &ver, "-H", "Content-Type: application/json", "-d", &data])
+        .output()
+        .map_err(|e| format!("cannot run composio: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("linkedin {action} failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>()));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let s = stdout.trim();
+    if s.is_empty() {
+        return Ok(None); // finalizeUpload answers with no body
+    }
+    serde_json::from_str(s).map(Some).map_err(|_| "linkedin answered with something that is not JSON".to_string())
+}
+
+/// What `initializeUpload` returns: the video URN, the finalize token, and the parts to PUT.
+pub struct VideoUpload {
+    pub urn: String,
+    pub token: String,
+    /// (url, first byte, last byte) per upload instruction.
+    pub parts: Vec<(String, u64, u64)>,
+}
+
+pub fn video_init(owner: &str, size: u64) -> Result<VideoUpload, PostError> {
+    if !valid_owner(owner) {
+        return Err(PostError::Failed("your LinkedIn id is not a person URN; reconnect LinkedIn".into()));
+    }
+    let v = proxy_videos(90, "initializeUpload", &json!({"initializeUploadRequest": {"owner": owner, "fileSizeBytes": size}})).map_err(PostError::Failed)?;
+    let val = v.as_ref().and_then(|v| v.get("value")).or(v.as_ref()).ok_or_else(|| PostError::Failed("LinkedIn returned no upload instructions".into()))?;
+    let urn = val["video"].as_str().ok_or_else(|| PostError::Failed("LinkedIn returned no video id".into()))?.to_string();
+    if !urn.starts_with("urn:li:video:") {
+        return Err(PostError::Failed("LinkedIn returned an unexpected video id".into()));
+    }
+    let token = val["uploadToken"].as_str().unwrap_or("").to_string();
+    let parts: Vec<(String, u64, u64)> = val["uploadInstructions"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| Some((p["uploadUrl"].as_str()?.to_string(), p["firstByte"].as_u64().unwrap_or(0), p["lastByte"].as_u64().unwrap_or(size.saturating_sub(1)))))
+                .collect()
+        })
+        .unwrap_or_default();
+    if parts.is_empty() {
+        return Err(PostError::Failed("LinkedIn returned no upload URL".into()));
+    }
+    Ok(VideoUpload { urn, token, parts })
+}
+
+pub fn video_finalize(upload: &VideoUpload, etags: &[String]) -> Result<(), PostError> {
+    proxy_videos(90, "finalizeUpload", &json!({"finalizeUploadRequest": {"video": upload.urn, "uploadToken": upload.token, "uploadedPartIds": etags}})).map(|_| ()).map_err(PostError::Failed)
+}
+
+/// The upload's processing state, from the allow-listed GET_VIDEOS tool.
+pub fn video_status(urn: &str) -> Result<Option<String>, String> {
+    let data = read("LINKEDIN_GET_VIDEOS", &json!({"video_urn": urn}))?;
+    let st = data["value"]["status"].as_str().or_else(|| data["status"].as_str()).or_else(|| data["value"].as_array().and_then(|a| a.first()).and_then(|x| x["status"].as_str()));
+    Ok(st.map(String::from))
+}
+
+/// PUT one part of the video to its pre-signed URL with curl, returning the ETag to finalize with.
+/// `-q` ignores a leftover `.curlrc`, `--noproxy '*'` bypasses proxy env, https only, no redirects.
+pub fn put_file(url: &str, path: &Path, start: u64, end: u64, size: u64) -> Result<String, PostError> {
+    if !valid_upload_url(url) {
+        return Err(PostError::Failed("refused an upload address that is not LinkedIn's".into()));
+    }
+    let curl = std::env::var("POS_CURL").unwrap_or_else(|_| "curl".into());
+    let headers = std::env::temp_dir().join(format!("posd-put-{}-{start}.h", std::process::id()));
+    let range = format!("Content-Range: bytes {start}-{end}/{size}");
+    let out = Command::new(&curl)
+        .args(["-q", "--noproxy", "*", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0", "-sS", "-X", "PUT", "-H", "Content-Type: video/mp4", "-H", &range, "--upload-file"])
+        .arg(path)
+        .arg("-D")
+        .arg(&headers)
+        .args(["-o", "/dev/null", "--max-time", "600", url])
+        .output()
+        .map_err(|_| PostError::Failed("could not run curl".into()))?;
+    let etag = std::fs::read_to_string(&headers).ok().and_then(|h| h.lines().find(|l| l.to_ascii_lowercase().starts_with("etag:")).map(|l| l[5..].trim().to_string()));
+    let _ = std::fs::remove_file(&headers);
+    if !out.status.success() {
+        return Err(PostError::Failed("the video upload failed; nothing was posted".into()));
+    }
+    etag.filter(|e| !e.is_empty()).ok_or_else(|| PostError::Failed("LinkedIn sent no upload receipt; nothing was posted".into()))
 }
 
 /// `{toolkit: {connected, accounts}}` for the offered toolkits.
@@ -196,6 +316,54 @@ pub fn github() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_targets_are_linkedin_only() {
+        assert!(valid_upload_url("https://www.linkedin.com/dms-uploads/mp/v2/x/upload?x=1"));
+        assert!(valid_upload_url("https://media.linkedin.com/dms-uploads/a"));
+        for bad in [
+            "file:///etc/passwd",
+            "http://www.linkedin.com/dms-uploads/x",
+            "https://evil.tld/dms-uploads/x",
+            "https://www.linkedin.com.evil.tld/dms-uploads/x",
+            "https://user@www.linkedin.com/dms-uploads/x",
+            "https://www.linkedin.com:8443/dms-uploads/x",
+            "https://www.linkedin.com/other/x",
+            "https://127.0.0.1/dms-uploads/x",
+        ] {
+            assert!(!valid_upload_url(bad), "{bad} must be refused");
+        }
+        assert!(valid_owner("urn:li:person:f5nuGLGjIq"));
+        assert!(!valid_owner("urn:li:organization:1"), "organization pages are out of scope");
+        assert!(!valid_owner("urn:li:person:a/b"));
+    }
+
+    #[test]
+    fn video_slugs_are_allow_listed() {
+        assert!(POST.contains(&"LINKEDIN_CREATE_VIDEO_POST"), "the post slug may be approved");
+        assert!(READ.contains(&"LINKEDIN_GET_VIDEOS"), "the status tool is a read");
+        assert!(read("LINKEDIN_CREATE_VIDEO_POST", &json!({})).is_err(), "a post slug is never an autonomous read");
+        assert!(proxy_videos(5, "deletePost", &json!({})).is_err(), "only the two video actions are baked in");
+    }
+
+    #[test]
+    fn put_refuses_bad_urls_before_running_curl() {
+        // A marker proves curl was never invoked for a refused target.
+        let dir = std::env::temp_dir().join(format!("posd-put-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("curl");
+        std::fs::write(&fake, format!("#!/bin/sh\n touch {}\n", dir.join("ran").display())).unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        unsafe { std::env::set_var("POS_CURL", &fake) };
+        let r = put_file("file:///etc/passwd", &dir.join("v.mp4"), 0, 1, 2);
+        unsafe { std::env::remove_var("POS_CURL") };
+        assert!(r.is_err());
+        assert!(!dir.join("ran").exists(), "curl must not run for a refused URL");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     use super::*;
     #[test]
     fn allowlist_enforced() {

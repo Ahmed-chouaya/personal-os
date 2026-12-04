@@ -1,0 +1,11 @@
+#!/bin/sh
+# Fake curl for e2e: writes an ETag header dump to the -D target and never touches the network.
+# Only the daemon's PUT argv is expected: ... -D <file> -o /dev/null --max-time 600 <url>
+h=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = "-D" ] && h="$a"
+  prev="$a"
+done
+[ -n "$h" ] && printf 'HTTP/2 200\r\netag: fake-etag\r\n\r\n' > "$h"
+exit 0

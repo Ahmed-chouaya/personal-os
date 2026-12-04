@@ -382,7 +382,7 @@ fn recent_jobs(c: &Connection, since: i64) -> String {
 }
 
 fn posts(c: &Connection, now: i64) -> String {
-    crate::actions::list(c, "state='scheduled' OR (state='done' AND executed_at>=?1) ORDER BY run_at", [now - 7 * 86400])
+    crate::actions::list(c, "a.state='scheduled' OR (a.state='done' AND a.executed_at>=?1) ORDER BY a.run_at", [now - 7 * 86400])
         .unwrap_or_default()
         .iter()
         .map(|a| format!("- {} {} {}: {}", a.state, a.platform, fmt_ts(a.run_at), a.text.chars().take(80).collect::<String>()))

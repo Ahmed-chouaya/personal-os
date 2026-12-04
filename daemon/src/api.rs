@@ -565,7 +565,7 @@ async fn link(State(app): S, Path(toolkit): Path<String>) -> R {
 
 async fn list_actions(State(app): S) -> R {
     let c = app.db.lock().unwrap();
-    Ok(Json(json!(actions::list(&c, "1 ORDER BY id DESC LIMIT 200", []).map_err(err)?)))
+    Ok(Json(json!(actions::list(&c, "1 ORDER BY a.id DESC LIMIT 200", []).map_err(err)?)))
 }
 
 #[derive(Deserialize)]
@@ -579,6 +579,19 @@ struct NewAction {
     creative_job_id: Option<i64>,
     #[serde(default)]
     deliverable_id: Option<i64>,
+    /// v4.8: "text", "image" or "video"; derived when absent.
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+fn ffprobe_seconds(path: &std::path::Path) -> Option<f64> {
+    let bin = std::env::var("POS_FFPROBE").unwrap_or_else(|_| "ffprobe".into());
+    let out = std::process::Command::new("timeout")
+        .args(["20", &bin, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 /// Trust boundary for outside writes: everything an approved post will send is checked here.
@@ -592,6 +605,11 @@ fn validate_action(a: &NewAction, now: i64) -> Result<(), String> {
     };
     if text.is_empty() || text.chars().count() > max {
         return Err(format!("text must be 1..{max} characters for {}", a.platform));
+    }
+    if let Some(t) = &a.title {
+        if t.chars().count() > 300 {
+            return Err("title must be at most 300 characters".into());
+        }
     }
     if a.platform == "reddit" {
         let sub = a.subreddit.as_deref().unwrap_or("");
@@ -621,23 +639,68 @@ async fn create_action(State(app): S, Json(b): Json<NewAction>) -> R {
             return Err(bad("an image can only be attached to a LinkedIn post, and the creative must exist"));
         }
     }
-    let c = app.db.lock().unwrap();
-    if let Some(d) = b.deliverable_id {
-        let Some((path, mime, _)) = crate::studio::deliverable(&c, &app.data, d) else { return Err(bad("that studio file doesn't exist")) };
-        if mime.starts_with("video/") {
-            return Err(bad("video posting isn't supported yet: download the video and post it yourself"));
-        }
-        if b.platform != "linkedin" || !mime.starts_with("image/") || !path.exists() || b.creative_job_id.is_some() {
-            return Err(bad("one image can be attached, to a LinkedIn post only"));
-        }
+    // v4.8: the kind, the attached file's real facts, and the approved LinkedIn owner.
+    let mut kind = b.kind.clone().unwrap_or_default();
+    if !kind.is_empty() && !["text", "image", "video"].contains(&kind.as_str()) {
+        return Err(bad("kind must be text, image or video"));
     }
-    c.execute(
-        "INSERT INTO actions(job_id,platform,text,title,subreddit,run_at,created_at,creative_job_id,deliverable_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![b.job_id, b.platform, b.text.trim(), b.title.map(|t| t.trim().to_string()), b.subreddit, b.run_at.max(now), now, b.creative_job_id, b.deliverable_id],
-    )
-    .map_err(err)?;
-    let id = c.last_insert_rowid();
-    db::event(&c, None, "action_approved", &format!("post #{id} to {} approved for {}", b.platform, sched::fmt_ts(b.run_at.max(now))));
+    if let Some(d) = b.deliverable_id {
+        let c = app.db.lock().unwrap();
+        let Some((path, mime, _name)) = crate::studio::deliverable(&c, &app.data, d) else { return Err(bad("that studio file doesn't exist")) };
+        let job_kind: String = c
+            .query_row("SELECT j.kind FROM deliverables d JOIN jobs j ON j.id=d.job_id WHERE d.id=?1", [d], |r| r.get(0))
+            .unwrap_or_default();
+        if kind.is_empty() {
+            kind = if mime.starts_with("video/") { "video".into() } else { "image".into() };
+        }
+        match kind.as_str() {
+            "video" => {
+                if b.platform != "linkedin" {
+                    return Err(bad("a video can only be posted to LinkedIn"));
+                }
+                if mime != "video/mp4" || !matches!(job_kind.as_str(), "studio" | "agent_run") {
+                    return Err(bad("only an H.264 MP4 made by the studio or an agent can be posted"));
+                }
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if size == 0 || size > actions::MAX_VIDEO_BYTES {
+                    return Err(bad("the video is over the 20 MB upload limit"));
+                }
+                // LinkedIn's own limit; a missing ffprobe accepts and lets LinkedIn reject.
+                if ffprobe_seconds(&path).is_some_and(|s| s > 15.0 * 60.0) {
+                    return Err(bad("the video is longer than 15 minutes"));
+                }
+            }
+            "image" => {
+                if b.platform != "linkedin" || !mime.starts_with("image/") || b.creative_job_id.is_some() {
+                    return Err(bad("one image can be attached, to a LinkedIn post only"));
+                }
+            }
+            _ => return Err(bad("that file can't be attached to this post")),
+        }
+    } else if kind == "video" || kind == "image" {
+        return Err(bad("that post needs a file"));
+    } else {
+        kind = "text".into();
+    }
+    // The identity is approved with the post; the executor refuses if it changes later.
+    let owner = if kind == "video" {
+        let info = blocking(|| connectors::read("LINKEDIN_GET_MY_INFO", &json!({}))).await?;
+        Some(actions::linkedin_urn(&info).ok_or_else(|| bad("could not read your LinkedIn id; reconnect LinkedIn and try again"))?)
+    } else {
+        None
+    };
+    let run_at = b.run_at.max(now);
+    let id = {
+        let c = app.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO actions(job_id,platform,text,title,subreddit,run_at,created_at,creative_job_id,deliverable_id,kind,owner_urn) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![b.job_id, b.platform, b.text.trim(), b.title.map(|t| t.trim().to_string()), b.subreddit, run_at, now, b.creative_job_id, b.deliverable_id, kind, owner],
+        )
+        .map_err(err)?;
+        c.last_insert_rowid()
+    };
+    let c = app.db.lock().unwrap();
+    db::event(&c, None, "action_approved", &format!("{kind} post #{id} to {} approved for {}", b.platform, sched::fmt_ts(run_at)));
     drop(c);
     app.notify();
     Ok(Json(json!({"id": id})))
@@ -1643,7 +1706,7 @@ mod tests {
     #[test]
     fn action_validation() {
         let a = |platform: &str, text: &str, sub: Option<&str>, title: Option<&str>, run_at: i64| NewAction {
-            platform: platform.into(), text: text.into(), run_at, title: title.map(String::from), subreddit: sub.map(String::from), job_id: None, creative_job_id: None, deliverable_id: None,
+            platform: platform.into(), text: text.into(), run_at, title: title.map(String::from), subreddit: sub.map(String::from), job_id: None, creative_job_id: None, deliverable_id: None, kind: None,
         };
         assert!(validate_action(&a("x", "hi", None, None, 100), 100).is_ok());
         assert!(validate_action(&a("x", &"a".repeat(281), None, None, 100), 100).is_err());

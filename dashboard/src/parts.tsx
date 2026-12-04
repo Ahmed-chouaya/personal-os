@@ -117,7 +117,7 @@ const selectCls = 'h-9 rounded-md border bg-background px-2 text-sm text-foregro
 const TOOLKIT: Record<string, string> = { linkedin: 'linkedin', x: 'twitter', reddit: 'reddit' }
 
 /** The only way a post gets approved: the author confirms the exact text and time here (validate_action checks it). */
-export function Schedule({ init, jobId, onDone }: { init: { platform: string; text: string; title?: string; subreddit?: string; creative?: number | null; deliverable?: number | null }; jobId: number | null; onDone?: () => void }) {
+export function Schedule({ init, jobId, onDone }: { init: { platform: string; text: string; title?: string; subreddit?: string; creative?: number | null; deliverable?: number | null; video?: boolean }; jobId: number | null; onDone?: () => void }) {
   const [platform, setPlatform] = useState(init.platform)
   const [text, setText] = useState(init.text)
   const [title, setTitle] = useState(init.title ?? '')
@@ -140,7 +140,13 @@ export function Schedule({ init, jobId, onDone }: { init: { platform: string; te
       </div>
       <Textarea rows={6} value={text} onChange={e => setText(e.target.value)} aria-label="Post text" />
       {init.creative && <p className="text-sm text-muted-foreground">{platform === 'linkedin' ? `The image from creative #${init.creative} is attached.` : 'Images attach to LinkedIn posts only.'}</p>}
-      {init.deliverable && <p className="text-sm text-muted-foreground">{platform === 'linkedin' ? 'The studio image is attached.' : 'Images attach to LinkedIn posts only.'}</p>}
+      {init.deliverable && !init.video && <p className="text-sm text-muted-foreground">{platform === 'linkedin' ? 'The studio image is attached.' : 'Images attach to LinkedIn posts only.'}</p>}
+      {init.deliverable && init.video && (
+        <div className="flex flex-col gap-2 rounded-xl border p-3">
+          <video className="w-full max-w-xs rounded-lg border bg-black" src={`/deliverables/${init.deliverable}`} controls preload="metadata" aria-label="The video you are about to post" />
+          <p className="text-sm text-muted-foreground">This exact video goes to {PLATFORM[platform]}, with the text above.</p>
+        </div>
+      )}
       {!linked(platform) && <Notice tone="bad">{PLATFORM[platform]} isn't connected. <a className="underline" href="#/settings/accounts">Connect it in Accounts</a>, or pick another platform.</Notice>}
       <div className="flex flex-wrap items-center gap-3">
         <Act variant="default" onRun={submit} disabled={!linked(platform) || over}>Schedule post</Act>
@@ -220,9 +226,10 @@ export function Deliverables({ items, jobId }: { items: Deliverable[]; jobId: nu
             <a className="inline-flex items-center gap-1.5 underline underline-offset-4" href={`/deliverables/${d.id}`} download={d.name}><Download className="size-3.5" />{d.name}</a>
             <span className="text-xs text-muted-foreground">{(d.size / 1048576).toFixed(1)} MB</span>
             {d.mime.startsWith('image/') && <Button size="sm" variant="outline" onClick={() => setPost(p => (p === d.id ? null : d.id))}>Attach to post</Button>}
-            {d.mime.startsWith('video/') && <span className="text-xs text-muted-foreground">Video posting isn't supported yet: download it to post.</span>}
+            {d.mime === 'video/mp4' && <Button size="sm" variant="outline" onClick={() => setPost(p => (p === d.id ? null : d.id))}>Post to LinkedIn</Button>}
+            {d.mime.startsWith('video/') && d.mime !== 'video/mp4' && <span className="text-xs text-muted-foreground">Only H.264 MP4 can be posted.</span>}
           </div>
-          {post === d.id && <div className="rounded-xl border p-3"><Schedule init={{ platform: 'linkedin', text: '', deliverable: d.id }} jobId={jobId} /></div>}
+          {post === d.id && <div className="rounded-xl border p-3"><Schedule init={{ platform: 'linkedin', text: '', deliverable: d.id, video: d.mime === 'video/mp4' }} jobId={jobId} /></div>}
         </div>
       ))}
     </div>
@@ -283,11 +290,12 @@ export function PostProblem({ a, onChange }: { a: Action; onChange?: () => void 
     <div className="flex flex-col gap-4 p-6">
       <div><p className="text-sm text-muted-foreground">Post to {PLATFORM[a.platform]}, planned for {fmt(a.run_at)}</p><h2 className="mt-1 text-2xl font-semibold tracking-tight">{a.state === 'missed' ? 'This post missed its time' : 'Did this post go out?'}</h2></div>
       <Notice tone="bad">{a.error}</Notice>
+      {a.deliverable_id && a.deliverable_mime === 'video/mp4' && <video className="w-full max-w-sm rounded-lg border bg-black" src={`/deliverables/${a.deliverable_id}`} controls preload="metadata" aria-label={a.deliverable_name ?? 'the video'} />}
       <div className="rounded-xl border bg-card px-4 py-3 text-[15px] leading-7 whitespace-pre-wrap">{a.text}</div>
       <p className="text-sm text-muted-foreground">{a.state === 'missed' ? 'The PC was off or asleep past the late window. Schedule it again if it still matters.' : `Check your ${PLATFORM[a.platform]} profile before doing anything, so it isn't posted twice.`}</p>
       <div className="flex gap-2"><Act variant="default" onRun={() => api(`/actions/${a.id}/resolve`, 'POST').then(onChange)}>Mark resolved</Act><Button variant="outline" size="sm" asChild><a href="#/inbox/posts">See all posts</a></Button></div>
       <Collapsible><CollapsibleTrigger className="text-sm text-muted-foreground underline">Schedule it again</CollapsibleTrigger>
-        <CollapsibleContent className="mt-3"><Schedule init={{ platform: a.platform, text: a.text, title: a.title ?? '', subreddit: a.subreddit ?? '', creative: a.creative_job_id }} jobId={a.job_id} onDone={onChange} /></CollapsibleContent></Collapsible>
+        <CollapsibleContent className="mt-3"><Schedule init={{ platform: a.platform, text: a.text, title: a.title ?? '', subreddit: a.subreddit ?? '', creative: a.creative_job_id, deliverable: a.deliverable_id ?? null, video: a.deliverable_mime === 'video/mp4' }} jobId={a.job_id} onDone={onChange} /></CollapsibleContent></Collapsible>
     </div>
   )
 }

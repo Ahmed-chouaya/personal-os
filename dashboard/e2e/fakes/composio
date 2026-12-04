@@ -1,8 +1,23 @@
 #!/bin/sh
-case "$1 $2" in
-  "connections list") echo '{"linkedin":[{"id":"l1","status":"ACTIVE"}]}' ;;
-  "tools list") echo '[{"slug":"LINKEDIN_GET_MY_INFO","name":"Get my info","description":"Your profile","tags":["readOnlyHint"]},{"slug":"LINKEDIN_DELETE_POST","name":"Delete post","description":"Delete","tags":["destructiveHint"]}]' ;;
-  "execute LINKEDIN_GET_MY_INFO") echo '{"successful":true,"data":{"sub":"me"}}' ;;
-  "execute LINKEDIN_CREATE_LINKED_IN_POST") echo '{"successful":true,"data":{"id":"urn:li:share:1"}}' ;;
+# Fake Composio CLI for e2e. `proxy` answers the two LinkedIn video endpoints; execute covers the
+# read/post slugs the daemon uses. Nothing leaves the machine.
+case "$1" in
+  proxy)
+    case "$2" in
+      *action=initializeUpload*)
+        echo '{"value":{"video":"urn:li:video:TEST1","uploadToken":"tok","uploadInstructions":[{"uploadUrl":"https://www.linkedin.com/dms-uploads/mp4/test.mp4","firstByte":0,"lastByte":5175}]}}' ;;
+      *action=finalizeUpload*) : ;;
+      *) echo '{"error":"unexpected proxy call"}' >&2; exit 1 ;;
+    esac ;;
+  execute)
+    case "$2" in
+      LINKEDIN_GET_MY_INFO) echo '{"successful":true,"data":{"sub":"me"}}' ;;
+      LINKEDIN_GET_VIDEOS) echo '{"successful":true,"data":{"status":"AVAILABLE"}}' ;;
+      LINKEDIN_CREATE_VIDEO_POST) echo '{"successful":true,"data":{"id":"urn:li:share:video-1"}}' ;;
+      LINKEDIN_CREATE_LINKED_IN_POST) echo '{"successful":true,"data":{"id":"urn:li:share:1"}}' ;;
+      *) echo '{"successful":false,"error":"No active connection found"}' ;;
+    esac ;;
+  connections) echo '{"linkedin":[{"id":"l1","status":"ACTIVE"}]}' ;;
+  tools) echo '[{"slug":"LINKEDIN_GET_MY_INFO","name":"Get my info","description":"Your profile","tags":["readOnlyHint"]},{"slug":"LINKEDIN_DELETE_POST","name":"Delete post","description":"Delete","tags":["destructiveHint"]}]' ;;
   *) echo '{"successful":false,"error":"No active connection found"}' ;;
 esac

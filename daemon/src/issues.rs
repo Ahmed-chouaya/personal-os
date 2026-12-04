@@ -214,25 +214,6 @@ pub fn expand_skills(agent: &db::Agent, enabled: &[String]) -> Vec<String> {
     list.into_iter().filter(|s| enabled.contains(s)).collect()
 }
 
-/// Tool-use summaries pair `tool_use` with its `tool_result` by id, for the live step list (§3).
-pub fn pair_steps(transcript: &str) -> Vec<Value> {
-    let mut steps: Vec<Value> = vec![];
-    for line in transcript.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        if v["type"] == "tool_use" {
-            let input = &v["part"]["state"]["input"];
-            let detail = ["command", "path", "filePath", "url", "query", "pattern"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
-            steps.push(serde_json::json!({"id": v["part"]["id"], "tool": v["part"]["tool"], "detail": detail.chars().take(160).collect::<String>(), "state": "running"}));
-        } else if v["type"] == "tool_result" {
-            let id = &v["part"]["id"];
-            if let Some(s) = steps.iter_mut().find(|s| s["id"] == *id) {
-                s["state"] = "done".into();
-            }
-        }
-    }
-    steps
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,10 +311,6 @@ mod tests {
         assert_eq!(expand_skills(&a, &enabled), enabled, "* means every enabled skill");
         a.skills = "[\"animate\",\"gone\"]".into();
         assert_eq!(expand_skills(&a, &enabled), vec!["animate"], "a removed skill is skipped");
-        let t = r#"{"type":"tool_use","part":{"id":"p1","tool":"shell","state":{"input":{"command":"npm run build"}}}}
-{"type":"tool_result","part":{"id":"p1","state":{"output":"ok"}}}"#;
-        let s = pair_steps(t);
-        assert_eq!((s[0]["detail"].as_str().unwrap(), s[0]["state"].as_str().unwrap()), ("npm run build", "done"));
     }
 
     #[test]

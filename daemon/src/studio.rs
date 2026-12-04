@@ -150,18 +150,6 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Enabled skills as a Claude plugin folder (the Claude engine's skills source, v4.4).
-fn build_plugin(skills: &Path, out: &Path) -> std::io::Result<Vec<String>> {
-    std::fs::create_dir_all(out.join(".claude-plugin"))?;
-    std::fs::write(out.join(".claude-plugin/plugin.json"), r#"{"name":"pos-studio","description":"Personal OS studio skills","version":"1.0.0"}"#)?;
-    let mut names = vec![];
-    for (name, dir) in enabled_skills(skills)? {
-        copy_tree(&dir, &out.join("skills").join(&name))?;
-        names.push(name);
-    }
-    Ok(names)
-}
-
 /// The same plugin folder, but only the given slugs (a v5 agent's skills).
 fn build_plugin_by_slug(skills: &Path, slugs: &[String], out: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(out.join(".claude-plugin"))?;
@@ -352,7 +340,18 @@ pub fn sweep() {
 /// A stored deliverable: (path, mime, name).
 pub fn deliverable(c: &Connection, data: &Path, id: i64) -> Option<(PathBuf, String, String)> {
     let (job, file, mime, name): (i64, String, String, String) = c.query_row("SELECT job_id, file, mime, name FROM deliverables WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok()?;
-    Some((data.join("jobs").join(job.to_string()).join("deliverables").join(file), mime, name))
+    // v4.8: the path must stay inside the store. A file name is a bare component; the canonical
+    // path must keep the <data>/jobs/<job>/deliverables/ prefix.
+    if file.is_empty() || file.contains('/') || file.contains('\\') || file.contains("..") {
+        return None;
+    }
+    let dir = data.join("jobs").join(job.to_string()).join("deliverables");
+    let base = std::fs::canonicalize(&dir).ok()?;
+    let full = std::fs::canonicalize(dir.join(&file)).ok()?;
+    if !full.starts_with(&base) {
+        return None;
+    }
+    Some((full, mime, name))
 }
 
 pub fn list(c: &Connection, cond: &str, p: impl rusqlite::Params) -> Vec<Value> {
