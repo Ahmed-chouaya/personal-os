@@ -487,7 +487,7 @@ async fn inbox(State(app): S) -> R {
     let c = app.db.lock().unwrap();
     let jobs = db::jobs_where(
         &c,
-        "state='succeeded' AND score IS NULL AND kind!='brief' AND thread_id IS NULL AND finished_at>=?1 ORDER BY id DESC",
+        "state='succeeded' AND score IS NULL AND kind NOT IN ('brief','agent_run') AND thread_id IS NULL AND finished_at>=?1 ORDER BY id DESC",
         [db::now() - sched::INBOX_DAYS * 86400],
     )
     .map_err(err)?;

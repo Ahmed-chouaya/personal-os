@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Inbox as InboxIcon } from 'lucide-react'
-import { ago, DEPARTMENT, type Job } from '../api'
+import { ago, DEPARTMENT, type Issue, type Job } from '../api'
 import type { PageProps } from '../App'
 import { GROUPS, PROPOSAL_COPY, type Need } from '../logic'
 import { step, useListKeys } from '../keys'
@@ -30,6 +30,7 @@ export function needText(n: Need): { q: string; s: string; tone: 'needs' | 'bad'
 export default function Home({ tick, nav, status, needs, needsReady, assistant }: PageProps) {
   const [since] = useState(() => { try { return Number(localStorage.getItem(LAST_SEEN)) || Math.floor(Date.now() / 1000) - 86400 } catch { return Math.floor(Date.now() / 1000) - 86400 } })
   const counts = useFetch<{ counts: Record<string, number> }>(`/events?since=${since}`, tick)
+  const review = useFetch<Issue[]>('/issues?status=in_review', tick)
   useEffect(() => {
     const save = () => { try { localStorage.setItem(LAST_SEEN, String(Math.floor(Date.now() / 1000))) } catch { /* private window */ } }
     addEventListener('pagehide', save) // closing the tab while here also counts as leaving
@@ -50,6 +51,12 @@ export default function Home({ tick, nav, status, needs, needsReady, assistant }
   return (
     <>
       <Column title="Needs you">
+        {review.data && review.data.length > 0 && (
+          <div className="border-b pb-2">
+            <GroupLabel count={review.data.length}>Runs to review</GroupLabel>
+            {review.data.map(i => <ListItem key={i.id} title={i.title} sub={`${i.key} · finished, waiting for you`} href={`#/work/${i.id}`} tone="needs" />)}
+          </div>
+        )}
         <Segmented label="Show" className="mx-3 mb-2" value={filter} onChange={setFilter}
           options={[['all', `All ${needs.length}`], ['decide', `Decide ${count(0)}`], ...(count(1) ? [['wrong', `Problems ${count(1)}`] as ['wrong', string]] : []), ['read', `Read ${count(2)}`]]} />
         {!needsReady && <div className="grid gap-2 px-3 pt-2" aria-busy="true">{[0, 1, 2, 3].map(i => <Skeleton key={i} className="h-12 w-full" />)}</div>}

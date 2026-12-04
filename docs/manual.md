@@ -6,11 +6,19 @@ Personal OS is a background program (the daemon `posd`) on the author's PC. It w
 
 The left rail switches pages. Most pages have a list column, a main view, and sometimes a details panel on the right.
 
-- **Overview** (start page): a map of the system. Sources (Gmail, Calendar, Notion, GitHub, plus any other app you connected) feed the departments, and the departments feed Needs you, Posts, Memory and Opportunities. Each card shows its state, and a line moves toward Needs you when something waits. Drag to move the map, scroll to zoom. Click a card to open it: a department opens its latest job, an account opens Accounts. Every tile in the assistant panel is clickable too. The **assistant panel** on the right (on windows wider than 1280 px) shows four tiles (Needs you, This week's usage, Today, Connected) and an ask box. **Ctrl+J** focuses the box, and Enter starts a new chat with it.
-- **Needs you** (home): one ranked list of what is waiting for the author.
-  - The groups are "Waiting for your decision" (chat proposals), "Something went wrong" (failed jobs, posts that may or may not have gone out) and "Ready to read" (finished results).
-  - Each row shows what you decide on: the exact question, memory line or post text.
-  - The top item opens by default, and selecting another opens it with exactly what would happen. Single-key actions (A, E, R, U, N) work only after you pick an item with J/K or a click. When nothing waits, the page says "Nothing needs you." (while loading it shows placeholders, never a false "all clear"). Filters: All, Decide, Problems (only when something went wrong), Read. After you accept, reject or score, a short confirmation appears in the corner and the next item opens.
+- **Work** (start page): issues, the units of work the agents run.
+  - The sidebar filters: Inbox (issues in review), Running (a run is queued or active), All issues, My issues (assigned to you). Agent names sit below.
+  - **New issue:** a title, a brief the agent reads, and who it is for. Assigning an agent starts a run immediately.
+  - **Issue page:** description, status, assignee and priority (changing any of them is one click), **Run**, the cost of its runs so far, and the activity: your comments, each run with its live steps and the agent's reply, the files it wrote, and status changes.
+  - **Comments** reach the next run, with up to 4 attachments each (images, PDFs, text and video), the newest 20 files in total.
+  - An issue whose private-context agent ran becomes **private** for good; a workspace agent can never be assigned to it then.
+  - A finished run puts the issue **in review**; a failed one **blocks** it and offers Try again; cancelling restores the status it had.
+- **Team:** the agents.
+  - Built in: the **Chief of staff** (no tools, private context) and the **Studio** (workspace: shell, skills and files in a sandbox). Their slug, profile and private flag are fixed; their instructions and model are yours.
+  - New agents: name, slug, instructions, model (empty = the Settings model), effort, profile (no tools, or workspace), private context, and skills (one by one or every enabled one).
+  - An agent cannot be saved with private context and tools, and a workspace agent never receives private context. Editing is refused while it has a run queued or active.
+- **Chat:** ask for anything. The reply streams in word by word while the job runs, and **Stop** cancels the job on the daemon, so it stops using your subscription. A failed reply shows what went wrong in plain words, with **Try again**. Suggestions on an empty chat give a start.
+- **Help › System:** the earlier pages, unchanged: Overview (the map), Needs you (a ranked list of chat proposals, failures, results to score and runs waiting for review), the research Inbox, Jobs, Timeline and Opportunities.
 - **Inbox:** three views. To review opens the first result by default.
   - **To review:** results in a reading view, plus one question: was this useful? Answering shapes later work, and a research topic pauses after three "not useful" in a row. Drafts have "Schedule this" and "Copy text".
   - **Posts:** every scheduled post. Click one to see its full text, time and platform, and cancel it there. States:
@@ -23,8 +31,8 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - **History:** results already scored.
 - **Chat:** ask for anything. The reply streams in word by word while the job runs, and **Stop** cancels the job on the daemon, so it stops using your subscription. A failed reply shows what went wrong in plain words, with **Try again**. Suggestions on an empty chat give a start.
   - **The composer:** the paperclip attaches up to 4 files: images (PNG, JPEG, GIF, WebP, up to 5 MB), PDFs (up to 10 MB), text and code files (up to 200 KB) or videos (MP4, WebM, MOV, up to 200 MB). You can also drop files on the box or paste them. The daemon checks each file's real type and refuses anything else, with the reason on the file's chip. A video can't be sent to a model directly, so the daemon extracts three stills from it for the chat and keeps the file itself for the studio. Attachments go only to the chat's own model call, never to web research.
-  - **Model and reasoning** (one picker, like T3 Code's): the daemon discovers your models itself. Claude models come from Claude Code's own list, with each model's reasoning levels. OpenCode models (OpenCode, OpenCode Go, Ollama and any other provider you set up in OpenCode) come from OpenCode's model list, with their variants. The picker has groups on the left (Favorites, Claude, OpenCode), a search box, stars to keep favorites, Ctrl+1 to Ctrl+4 for the first four, Show more, and the selected model's reasoning levels on the right. Picking the checked level again returns to the default. Refresh asks both again (the list is otherwise cached for 10 minutes). An OpenCode chat runs with an agent that can use no tools, and its reply shows OpenCode's own errors, for example a free usage limit, with the time it resets (`Try again after Fri 04 Dec 01:00`). Free OpenCode models have a small quota per model; when one runs out, pick another model (an OpenCode Go model keeps going) or wait for the reset. The model and reasoning apply to the next message. A new chat starts from the model in Settings; an existing chat continues with what its last reply used. Opus, Extra high and Max use more of your weekly limit, and the composer says so. Each reply that used a non-default choice shows it underneath. The assistant answers from goals, memory and the latest brief, and has no web or account access of its own. To act, it proposes steps as cards: send a question to a web researcher, read an account, schedule a post, save to memory, make an image, or make a video in the studio.
-  - Each card shows exactly what would happen, with **Send / Save / Read / Make image / Make it**, **Edit** (the daemon re-checks the edit) and **Not this one** (with an optional reason the chat learns from).
+  - **Model and reasoning** (one picker, like T3 Code's): the daemon discovers your models itself. Claude models come from Claude Code's own list, with each model's reasoning levels. OpenCode models (OpenCode, OpenCode Go, Ollama and any other provider you set up in OpenCode) come from OpenCode's model list, with their variants. The picker has groups on the left (Favorites, Claude, OpenCode), a search box, stars to keep favorites, Ctrl+1 to Ctrl+4 for the first four, Show more, and the selected model's reasoning levels on the right. Picking the checked level again returns to the default. Refresh asks both again (the list is otherwise cached for 10 minutes). An OpenCode chat runs with an agent that can use no tools, and its reply shows OpenCode's own errors, for example a free usage limit, with the time it resets (`Try again after Fri 04 Dec 01:00`). Free OpenCode models have a small quota per model; when one runs out, pick another model (an OpenCode Go model keeps going) or wait for the reset. The model and reasoning apply to the next message. A new chat starts from the model in Settings; an existing chat continues with what its last reply used. Opus, Extra high and Max use more of your weekly limit, and the composer says so. Each reply that used a non-default choice shows it underneath. The assistant answers from goals, memory and the latest brief, and has no web or account access of its own. To act, it proposes steps as cards: create an issue for an agent (the card shows the title and brief), send a question to a web researcher, read an account, schedule a post, save to memory, make an image, or make a video in the studio.
+  - Each card shows exactly what would happen, with **Send / Save / Read / Make image / Make it / Create it**, **Edit** (the daemon re-checks the edit) and **Not this one** (with an optional reason the chat learns from).
   - Research, account reads and images appear in the thread as collapsible steps. Reply to continue.
   - The panel on the right lists what the chat can see, propose and never do.
 - **Jobs:**
@@ -50,14 +58,12 @@ The left rail switches pages. Most pages have a list column, a main view, and so
 - **Ctrl+J:** ask your chief of staff from anywhere: the assistant panel's box when it's on screen, otherwise the palette in Ask mode.
 - **Ctrl+K:** search pages, jobs, results, chats and commands. **Tab** switches the same box to asking the chat, and Enter sends.
 - **G then a letter:** go to a page.
-  - **V:** Overview
-  - **H:** Needs you
-  - **I:** Inbox
+  - **W:** Work
+  - **T:** Team
   - **C:** Chat
-  - **J:** Jobs
-  - **T:** Timeline
-  - **O:** Opportunities
+  - **I:** Inbox (Work, filtered to issues in review)
   - **S:** Settings
+  - **V:** Overview, **J:** Jobs and **O:** Opportunities still work for the Help › System pages.
 - **J / K** or **↑ / ↓:** move through a list. **Enter** opens. **Esc** closes or goes back.
 - **On the selected item:**
   - **A:** accept. For a post, it opens the schedule form; nothing is published until you confirm there.
@@ -70,6 +76,8 @@ The left rail switches pages. Most pages have a list column, a main view, and so
 ## How to
 
 - **Connect an account:** Settings → Accounts and permissions → Connect, or type any app name and press Connect. Finish the sign-in in the new tab, then press "Check again".
+- **Open an issue for an agent:** ask the chat for something and press **Create it** on its card, or open Work → New issue, write the brief and pick the agent. The agent starts at once. Comment on the issue for the next run; a finished run puts the issue in review, a failed one blocks it with **Try again**.
+- **Add an agent:** Team → New agent. Give it instructions and a model, choose "No tools" or "Workspace", and its skills. Private context is only for no-tools agents.
 - **Let the chat read an account:** press "Refresh actions", then switch the read-only actions you want to "Ask me each time". Each read still needs your click in the chat.
 - **Post to LinkedIn, X or Reddit:**
   1. Open a draft in the Inbox, or a post card in Chat.
