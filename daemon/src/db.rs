@@ -1,6 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub type Db = Arc<Mutex<Connection>>;
@@ -113,75 +114,117 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("every.research", "7"),
 ];
 
-pub fn open(path: &Path) -> rusqlite::Result<Connection> {
-    let c = Connection::open(path)?;
-    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
-    c.execute_batch(SCHEMA)?;
-    migrate(&c);
-    Ok(c)
+// ---- v5 versioned migration ----
+//
+// `user_version` holds the schema version. Every step is one `BEGIN IMMEDIATE` around the whole
+// run, with the version re-read inside it, so two processes can never apply a step twice. Only
+// `open_owner` migrates; everything else uses `open_checked` and refuses an unknown version.
+
+pub enum Step {
+    Sql(&'static str),
+    Fn(fn(&Connection) -> rusqlite::Result<()>),
 }
 
-/// Columns added after v1. ALTER fails harmlessly when the column already exists.
-fn migrate(c: &Connection) {
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN thread_id INTEGER", []);
-    let _ = c.execute("ALTER TABLE actions ADD COLUMN creative_job_id INTEGER", []);
-    // `prompt` keeps the author's input; the full prompt sent to Claude goes here.
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN sent_prompt TEXT", []);
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN dismissed_at INTEGER", []);
-    let _ = c.execute("ALTER TABLE proposals ADD COLUMN reason TEXT", []);
-    // v4.2: per-message model, effort and attachments (JSON list) for chat jobs.
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN model TEXT", []);
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN effort TEXT", []);
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN attachments TEXT", []);
-    // v4.4: a studio file attached to a post.
-    let _ = c.execute("ALTER TABLE actions ADD COLUMN deliverable_id INTEGER", []);
-    // v4.8: action kinds, the persisted pipeline step, and the approved LinkedIn owner.
-    let _ = c.execute("ALTER TABLE actions ADD COLUMN kind TEXT", []);
-    let _ = c.execute("ALTER TABLE actions ADD COLUMN step TEXT", []);
-    let _ = c.execute("ALTER TABLE actions ADD COLUMN owner_urn TEXT", []);
-    // Backfill: rows with a studio file were images; everything else was text. Explicit, once.
-    let _ = c.execute("UPDATE actions SET kind='image' WHERE kind IS NULL AND (deliverable_id IS NOT NULL OR creative_job_id IS NOT NULL)", []);
-    let _ = c.execute("UPDATE actions SET kind='text' WHERE kind IS NULL", []);
-    // v5 phase 1: a run is a job; its issue, agent and the permissions copied at queue time.
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN issue_id INTEGER", []);
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN agent_id INTEGER", []);
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN profile TEXT", []);
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN private_context INTEGER", []);
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN prev_status TEXT", []);
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN failure_reason TEXT", []);
-    let _ = c.execute("CREATE INDEX IF NOT EXISTS jobs_issue ON jobs(issue_id)", []);
-    let _ = c.execute("ALTER TABLE events ADD COLUMN issue_id INTEGER", []);
-    // v5 phase 2: comment authorship and the autopilot that caused a run.
-    let _ = c.execute("ALTER TABLE comments ADD COLUMN source TEXT NOT NULL DEFAULT 'author'", []);
-    let _ = c.execute("ALTER TABLE comments ADD COLUMN author_run_id INTEGER", []);
-    let _ = c.execute("ALTER TABLE jobs ADD COLUMN autopilot_id INTEGER", []);
-    // The autopilots are seeded once and then own their schedule (settings only mirror outwards).
-    let seeded: String = c.query_row("SELECT value FROM settings WHERE key='autopilots_seeded'", [], |r| r.get(0)).unwrap_or_default();
-    if seeded.is_empty() {
-        let now = now();
-        let hour = setting_i64(c, "brief_hour").clamp(0, 23);
-        for (i, kind) in ["brief", "weekly_review", "eng_review", "drafts", "github_profile", "career", "ideas", "research"].iter().enumerate() {
-            let e: i64 = setting(c, &format!("every.{kind}")).trim().parse().unwrap_or(0);
-            let next = if *kind == "brief" { next_brief_slot(now, hour) } else { now + e.max(1) * 86400 + i as i64 * 86400 };
-            let _ = c.execute(
-                "INSERT OR IGNORE INTO autopilots(kind,every_days,hour,enabled,next_at,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
-                params![kind, e, hour, (e > 0) as i64, next, now],
-            );
-        }
-        let _ = set_setting(c, "autopilots_seeded", "1");
+/// (version, step, touches data). Versions are strictly increasing from 1.
+pub const MIGRATIONS: &[(i64, Step, bool)] = &[(1, Step::Fn(v1), true), (2, Step::Fn(v2), true)];
+
+pub fn target_version() -> i64 {
+    MIGRATIONS.last().map(|m| m.0).unwrap_or(0)
+}
+
+fn pragmas(c: &Connection) {
+    let _ = c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=30000;");
+}
+
+fn version(c: &Connection) -> i64 {
+    c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0)
+}
+
+fn has_tables(c: &Connection) -> bool {
+    c.query_row("SELECT count(*) FROM sqlite_master WHERE type='table'", [], |r| r.get::<_, i64>(0)).map(|n| n > 0).unwrap_or(false)
+}
+
+/// Adds a column only when the table does not have it yet.
+fn add_column(c: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
+    let exists = c
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(1)).and_then(|cols| cols.collect::<Result<Vec<_>, _>>()))
+        .map(|cols| cols.iter().any(|x| x == column))
+        .unwrap_or(false);
+    if !exists {
+        c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
     }
-    // The built-in agents (spec §1): neither can be deleted; their profile and private flag are fixed.
+    Ok(())
+}
+
+/// v1: the schema (frozen here) plus every pre-v5 column and the idempotent seeds.
+fn v1(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(SCHEMA)?;
+    for (table, column, decl) in [
+        ("jobs", "thread_id", "INTEGER"),
+        ("actions", "creative_job_id", "INTEGER"),
+        ("jobs", "sent_prompt", "TEXT"),
+        ("jobs", "dismissed_at", "INTEGER"),
+        ("proposals", "reason", "TEXT"),
+        ("jobs", "model", "TEXT"),
+        ("jobs", "effort", "TEXT"),
+        ("jobs", "attachments", "TEXT"),
+        ("actions", "deliverable_id", "INTEGER"),
+        ("actions", "kind", "TEXT"),
+        ("actions", "step", "TEXT"),
+        ("actions", "owner_urn", "TEXT"),
+        ("jobs", "issue_id", "INTEGER"),
+        ("jobs", "agent_id", "INTEGER"),
+        ("jobs", "profile", "TEXT"),
+        ("jobs", "private_context", "INTEGER"),
+        ("jobs", "prev_status", "TEXT"),
+        ("jobs", "failure_reason", "TEXT"),
+        ("comments", "source", "TEXT NOT NULL DEFAULT 'author'"),
+        ("comments", "author_run_id", "INTEGER"),
+        ("jobs", "autopilot_id", "INTEGER"),
+        ("events", "issue_id", "INTEGER"),
+    ] {
+        add_column(c, table, column, decl)?;
+    }
+    let _ = c.execute("CREATE INDEX IF NOT EXISTS jobs_issue ON jobs(issue_id)", []);
+    // The built-in agents.
     let now = now();
     let _ = c.execute(
         "INSERT OR IGNORE INTO agents(slug,name,emoji,instructions,model,effort,skills,profile,private_context,builtin,created_at,updated_at)
          VALUES('chief','Chief of staff','',?,NULL,NULL,'[]','none',1,1,?,?)",
         params![CHIEF_INSTRUCTIONS, now, now],
-    );
+    )?;
     let _ = c.execute(
         "INSERT OR IGNORE INTO agents(slug,name,emoji,instructions,model,effort,skills,profile,private_context,builtin,created_at,updated_at)
          VALUES('studio','Studio','🎬',?,NULL,NULL,'[\"*\"]','workspace',0,1,?,?)",
         params![STUDIO_INSTRUCTIONS, now, now],
-    );
+    )?;
+    // The autopilots, once. A database with history seeds them disabled: a restore must not
+    // silently re-enable autonomous work.
+    let seeded: String = c.query_row("SELECT value FROM settings WHERE key='autopilots_seeded'", [], |r| r.get(0)).unwrap_or_default();
+    if seeded.is_empty() {
+        let jobs: i64 = c.query_row("SELECT count(*) FROM jobs", [], |r| r.get(0)).unwrap_or(0);
+        let hour = setting_i64(c, "brief_hour").clamp(0, 23);
+        for (i, kind) in ["brief", "weekly_review", "eng_review", "drafts", "github_profile", "career", "ideas", "research"].iter().enumerate() {
+            let e: i64 = setting(c, &format!("every.{kind}")).trim().parse().unwrap_or(0);
+            let next = if *kind == "brief" { next_brief_slot(now, hour) } else { now + e.max(1) * 86400 + i as i64 * 86400 };
+            let enabled = if jobs > 0 { 0 } else { (e > 0) as i64 };
+            let _ = c.execute(
+                "INSERT OR IGNORE INTO autopilots(kind,every_days,hour,enabled,next_at,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+                params![kind, e, hour, enabled, next, now],
+            );
+        }
+        let _ = set_setting(c, "autopilots_seeded", "1");
+        event(c, None, "migrated", "seeded the autopilots");
+    }
+    Ok(())
+}
+
+/// v2: the action-kind backfill (data), moved out of v1 so a pre-backfill restore still gets it.
+fn v2(c: &Connection) -> rusqlite::Result<()> {
+    c.execute("UPDATE actions SET kind='image' WHERE kind IS NULL AND (deliverable_id IS NOT NULL OR creative_job_id IS NOT NULL)", [])?;
+    c.execute("UPDATE actions SET kind='text' WHERE kind IS NULL", [])?;
+    Ok(())
 }
 
 pub const CHIEF_INSTRUCTIONS: &str = "You are the author's chief of staff. Turn rough asks into clear, small issues with a concrete outcome. You have no tools: work only from what you are given.";
@@ -193,6 +236,195 @@ fn next_brief_slot(now: i64, hour: i64) -> i64 {
     let Some(dt) = Local.timestamp_opt(now, 0).single() else { return now + 3600 };
     let Some(today) = Local.with_ymd_and_hms(dt.year(), dt.month(), dt.day(), hour.clamp(0, 23) as u32, 0, 0).single() else { return now + 3600 };
     if today.timestamp() > now { today.timestamp() } else { today.timestamp() + 86400 }
+}
+
+/// Runs the steps above `from`. The caller holds the write transaction.
+fn apply(c: &Connection, from: i64) -> rusqlite::Result<()> {
+    for (v, step, _) in MIGRATIONS {
+        if *v <= from {
+            continue;
+        }
+        match step {
+            Step::Sql(sql) => c.execute_batch(sql)?,
+            Step::Fn(f) => f(c)?,
+        }
+        c.execute_batch(&format!("PRAGMA user_version = {v};"))?;
+    }
+    Ok(())
+}
+
+fn chmod_private(path: &Path) {
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+/// The data folder holds the DB and its private content: 0700, and the DB files 0600.
+fn secure(data: &Path) {
+    let _ = std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700));
+    for f in ["posd.db", "posd.db-wal", "posd.db-shm", "posd.db-journal"] {
+        let p = data.join(f);
+        if p.exists() {
+            chmod_private(&p);
+        }
+    }
+}
+
+/// Reads `user_version` without writing, for the API and tests.
+pub fn schema_version(c: &Connection) -> (i64, i64) {
+    (version(c), target_version())
+}
+
+/// The owner connection: migrates under the write lock, after a `VACUUM INTO` backup. Used once at
+/// startup and by `posd add`/`posd restore`; everything else uses `open_checked`.
+pub fn open_owner(path: &Path) -> Result<Connection, String> {
+    let data = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(data).map_err(|e| format!("cannot create the data folder: {e}"))?;
+    let c = Connection::open(path).map_err(|e| format!("cannot open the database: {e}"))?;
+    pragmas(&c);
+    let v = version(&c);
+    let target = target_version();
+    if v > target {
+        return Err(format!("This database was written by a newer Personal OS (v{v}); update the app or run `posd restore <backup>`."));
+    }
+    if v == target {
+        secure(data);
+        return Ok(c);
+    }
+    let fresh = !has_tables(&c);
+    if v == 0 && !fresh {
+        backup(path, v, target)?;
+    }
+    // One write transaction for the whole run; the version is re-read inside it so a process that
+    // raced us applies nothing twice.
+    c.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("cannot lock the database: {e}"))?;
+    let now_v = version(&c);
+    if now_v >= target {
+        let _ = c.execute_batch("ROLLBACK");
+        secure(data);
+        return Ok(c);
+    }
+    // A fresh install jumps to the target (never replays old data steps); a legacy one runs all.
+    let steps: Vec<&(i64, Step, bool)> = if fresh { MIGRATIONS.iter().take(1).collect() } else { MIGRATIONS.iter().filter(|(vv, _, _)| *vv > now_v).collect() };
+    let mut failed: Option<rusqlite::Error> = None;
+    for (vv, step, _) in steps {
+        let r = match step {
+            Step::Sql(sql) => c.execute_batch(sql),
+            Step::Fn(f) => f(&c),
+        };
+        match r {
+            Ok(()) => {
+                let _ = c.execute_batch(&format!("PRAGMA user_version = {vv};"));
+            }
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    match failed {
+        None => {
+            if fresh {
+                let _ = c.execute_batch(&format!("PRAGMA user_version = {};", target_version()));
+            }
+            let _ = c.execute_batch("COMMIT");
+            event(&c, None, "migrated", &format!("database now v{}", target_version()));
+            clear_attempts(path);
+            secure(data);
+            Ok(c)
+        }
+        Some(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            let _ = std::fs::write(data.join("last-error"), format!("migration failed: {e}"));
+            Err(format!("migration failed: {e}; the database was left unchanged"))
+        }
+    }
+}
+
+/// Opens without migrating; refuses a version it does not know.
+pub fn open_checked(path: &Path) -> Result<Connection, String> {
+    let c = Connection::open(path).map_err(|e| format!("cannot open the database: {e}"))?;
+    pragmas(&c);
+    let (v, target) = schema_version(&c);
+    if v != target {
+        return Err(format!("the database is at v{v}, this build needs v{target}; start posd to migrate it"));
+    }
+    Ok(c)
+}
+
+/// A consistent copy of the source before a data step. `VACUUM INTO` reads through the pager, so
+/// committed WAL frames are included; the copy is a plain file.
+fn backup(path: &Path, from: i64, to: i64) -> Result<PathBuf, String> {
+    let data = path.parent().unwrap_or(Path::new("."));
+    let dir = data.join("backups");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create the backup folder: {e}"))?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    prune(&dir, 3);
+    // Three failed attempts for this version pair: refuse instead of a copy every restart.
+    let attempt = dir.join(format!(".attempts-v{from}-to-v{to}"));
+    let n: i64 = std::fs::read_to_string(&attempt).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    if n >= 3 {
+        return Err(format!("the migration to v{to} failed {n} times; look at the backups in {}", dir.display()));
+    }
+    let _ = std::fs::write(&attempt, (n + 1).to_string());
+    // A verified copy for the same pair is reused.
+    let prefix = format!("posd-");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(&prefix) && name.contains(&format!("-v{from}-to-v{to}.db")) {
+                // A real copy of this version, not a lazy open of any file.
+                let ok = Connection::open(e.path())
+                    .and_then(|b| b.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)))
+                    .map(|v| v == from)
+                    .unwrap_or(false);
+                if ok {
+                    return Ok(e.path());
+                }
+            }
+        }
+    }
+    // The source must be readable.
+    let ro = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("cannot read the database for a backup: {e}"))?;
+    if ro.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)).map(|s| s != "ok").unwrap_or(true) {
+        return Err("the database did not pass its integrity check; nothing was migrated".into());
+    }
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let dest = dir.join(format!("posd-{ms}-v{from}-to-v{to}.db"));
+    let _ = std::fs::remove_file(&dest);
+    // Pre-create 0600 so VACUUM INTO cannot make it world-readable.
+    std::fs::File::create(&dest).and_then(|f| f.set_permissions(std::fs::Permissions::from_mode(0o600))).map_err(|e| format!("cannot create the backup: {e}"))?;
+    ro.execute("VACUUM INTO ?1", [dest.to_string_lossy().to_string()]).map_err(|e| format!("the backup failed: {e}; nothing was migrated"))?;
+    let check = Connection::open(&dest).map_err(|e| format!("the backup cannot be opened: {e}"))?;
+    if check.query_row("PRAGMA integrity_check(1)", [], |r| r.get::<_, String>(0)).map(|s| s != "ok").unwrap_or(true) {
+        let _ = std::fs::remove_file(&dest);
+        return Err("the backup failed its integrity check; nothing was migrated".into());
+    }
+    Ok(dest)
+}
+
+fn clear_attempts(path: &Path) {
+    if let Some(dir) = path.parent() {
+        if let Ok(rd) = std::fs::read_dir(dir.join("backups")) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(".attempts") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+}
+
+fn prune(dir: &Path, keep: usize) {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("posd-") && e.file_name().to_string_lossy().ends_with(".db"))
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    while files.len() > keep {
+        let _ = std::fs::remove_file(files.remove(0));
+    }
 }
 
 pub fn now() -> i64 {
@@ -508,8 +740,10 @@ fn transcript_result(data: &Path, job: i64) -> Option<(String, bool)> {
 #[cfg(test)]
 pub fn mem() -> Connection {
     let c = Connection::open_in_memory().unwrap();
-    c.execute_batch(SCHEMA).unwrap();
-    migrate(&c);
+    let _ = c.execute_batch("PRAGMA user_version = 0;");
+    let _ = v1(&c);
+    let _ = v2(&c);
+    let _ = c.execute_batch(&format!("PRAGMA user_version = {};", target_version()));
     c
 }
 
@@ -530,6 +764,105 @@ mod tests {
         assert_eq!(get_job(&c, b).unwrap().unwrap().state, "failed");
         assert_eq!(get_job(&c, s).unwrap().unwrap().state, "failed", "studio jobs never requeue");
     }
+    #[test]
+    fn versions_are_ordered_and_target_is_derived() {
+        let mut last = 0;
+        for (i, (v, _, _)) in MIGRATIONS.iter().enumerate() {
+            assert_eq!(*v as usize, i + 1, "versions are 1..n");
+            assert!(*v > last);
+            last = *v;
+        }
+        assert_eq!(target_version(), last);
+    }
+
+    #[test]
+    fn a_newer_database_is_refused_and_left_alone() {
+        let dir = std::env::temp_dir().join(format!("posd-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("posd.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(&format!("CREATE TABLE marker(x INTEGER); PRAGMA user_version = {};", target_version() + 1)).unwrap();
+        }
+        let e = open_owner(&p).unwrap_err();
+        assert!(e.contains("newer Personal OS"), "{e}");
+        let c = Connection::open(&p).unwrap();
+        assert_eq!(version(&c), target_version() + 1, "no write at all");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_fresh_install_jumps_to_target_and_is_private() {
+        let dir = std::env::temp_dir().join(format!("posd-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("posd.db");
+        let c = open_owner(&p).unwrap();
+        assert_eq!(schema_version(&c), (target_version(), target_version()));
+        assert!(!dir.join("backups").exists(), "nothing to back up on an empty file");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600, "the DB is private");
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_legacy_database_gets_a_private_verified_backup() {
+        let dir = std::env::temp_dir().join(format!("posd-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("posd.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE actions(id INTEGER PRIMARY KEY, job_id INTEGER, platform TEXT NOT NULL, text TEXT NOT NULL, title TEXT, subreddit TEXT, run_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'scheduled', result TEXT, error TEXT, created_at INTEGER NOT NULL, executed_at INTEGER);
+                 INSERT INTO actions(platform,text,run_at,created_at) VALUES('x','kept',0,0);",
+            )
+            .unwrap();
+        }
+        let c = open_owner(&p).unwrap();
+        assert_eq!(schema_version(&c).0, target_version());
+        let bdir = dir.join("backups");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&bdir).unwrap().permissions().mode() & 0o777, 0o700);
+        let files: Vec<_> = std::fs::read_dir(&bdir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "db")).collect();
+        assert_eq!(files.len(), 1, "one backup for the upgrade");
+        assert_eq!(std::fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777, 0o600);
+        let b = Connection::open(&files[0]).unwrap();
+        let kept: String = b.query_row("SELECT text FROM actions", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "kept", "the backup holds the pre-migration row");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn backups_prune_to_three_and_a_failed_backup_blocks_the_migration() {
+        let dir = std::env::temp_dir().join(format!("posd-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("backups")).unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.join("backups").join(format!("posd-{i}-v0-to-v2.db")), "x").unwrap();
+        }
+        prune(&dir.join("backups"), 3);
+        assert_eq!(std::fs::read_dir(dir.join("backups")).unwrap().count(), 3, "the newest three stay");
+        let _ = std::fs::remove_dir_all(dir.join("backups"));
+        // A read-only backup folder stops the migration before any write.
+        let p = dir.join("posd.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch("CREATE TABLE actions(id INTEGER PRIMARY KEY, platform TEXT, text TEXT, run_at INTEGER, created_at INTEGER);").unwrap();
+        }
+        // A path where the backups folder should be: the backup cannot be created.
+        let _ = std::fs::remove_dir_all(dir.join("backups"));
+        std::fs::write(dir.join("backups"), "not a folder").unwrap();
+        let e = open_owner(&p).unwrap_err();
+        assert!(e.contains("backup"), "{e}");
+        let _ = std::fs::remove_file(dir.join("backups"));
+        let raw = Connection::open(&p).unwrap();
+        assert_eq!(version(&raw), 0, "no migration without a backup");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn settings_default_and_override() {
         let c = mem();

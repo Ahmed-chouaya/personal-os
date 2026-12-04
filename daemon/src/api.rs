@@ -143,7 +143,9 @@ async fn status(State(app): S) -> R {
     let last_idle: Option<String> = c
         .query_row("SELECT message FROM events WHERE kind='scheduler' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
         .ok();
+    let (version, target) = db::schema_version(&c);
     Ok(Json(json!({
+        "schema": {"version": version, "target": target},
         "now": now,
         "gate": sched::gate_reason(&c, now),
         "scheduler": last_idle,

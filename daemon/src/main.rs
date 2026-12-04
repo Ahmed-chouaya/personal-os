@@ -89,7 +89,14 @@ fn data_dir() -> PathBuf {
 
 fn open_db(data: &Path) -> rusqlite::Connection {
     std::fs::create_dir_all(data.join("jobs")).expect("create data dir");
-    db::open(&data.join("posd.db")).expect("open database")
+    match db::open_owner(&data.join("posd.db")) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::write(data.join("last-error"), &e);
+            eprintln!("{e}");
+            std::process::exit(78);
+        }
+    }
 }
 
 #[tokio::main]
@@ -98,6 +105,14 @@ async fn main() {
     let data = data_dir();
     match args.first().map(String::as_str) {
         Some("serve") => serve(data).await,
+        Some("restore") if args.len() >= 2 => match restore(&data, Path::new(&args[1])) {
+            Ok(()) => println!("restored {} into {}", args[1], data.display()),
+            Err(e) => {
+                let _ = std::fs::write(data.join("last-error"), &e);
+                eprintln!("{e}");
+                std::process::exit(78);
+            }
+        },
         Some("add") if args.len() >= 2 => {
             let urgent = args.iter().any(|a| a == "--urgent");
             let text = args[1..].iter().filter(|a| *a != "--urgent").cloned().collect::<Vec<_>>().join(" ");
@@ -106,7 +121,7 @@ async fn main() {
             let id = db::add_job(&c, "user", "task", None, &title, &text, if urgent { 0 } else { 1 }).expect("add job");
             println!("queued job {id}");
         }
-        _ => eprintln!("usage: posd serve | posd add \"<task>\" [--urgent]"),
+        _ => eprintln!("usage: posd serve | posd add \"<task>\" [--urgent] | posd restore <backup>"),
     }
 }
 
@@ -143,10 +158,39 @@ async fn serve(data: PathBuf) {
     api::serve(app).await;
 }
 
+/// Restores a backup: refuses while posd runs or a sidecar exists, removes the sidecars first,
+/// then opens (migrating an older backup forward) and records it. The manual documents this
+/// command instead of a hand copy, because a surviving newer WAL would replay over the file.
+fn restore(data: &Path, src: &Path) -> Result<(), String> {
+    if !src.is_file() {
+        return Err(format!("no such backup: {}", src.display()));
+    }
+    let running = std::process::Command::new("pgrep").args(["-f", "posd serve"]).status().map(|s| s.success()).unwrap_or(false);
+    if running {
+        return Err("posd is running; stop it first (systemctl --user stop posd)".into());
+    }
+    let db = data.join("posd.db");
+    for f in ["posd.db-wal", "posd.db-shm", "posd.db-journal"] {
+        let p = data.join(f);
+        if p.exists() {
+            std::fs::remove_file(&p).map_err(|e| format!("cannot remove {}: {e}", p.display()))?;
+        }
+    }
+    std::fs::copy(src, &db).map_err(|e| format!("cannot copy the backup: {e}"))?;
+    std::fs::File::open(&db).and_then(|f| f.sync_all()).map_err(|e| format!("cannot sync the database: {e}"))?;
+    let c = db::open_owner(&db)?;
+    let (v, target) = db::schema_version(&c);
+    if v != target {
+        return Err(format!("the restored database is v{v} but this build needs v{target}"));
+    }
+    db::event(&c, None, "restored", &format!("restored {}", src.display()));
+    Ok(())
+}
+
 /// Enqueue at most one due auto job when the gate is open. Idle otherwise.
 async fn scheduler(app: Arc<App>) {
     // Own connection: git calls below are slow and must not hold the API's lock (SQLite WAL allows this).
-    let c = db::open(&app.db_path).expect("open database");
+    let c = db::open_checked(&app.db_path).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(78) });
     let mut last_idle = String::new();
     // GitHub connection status, rechecked at most hourly so an idle scheduler doesn't call the CLI every minute.
     let gh = std::cell::Cell::new((0i64, false));
@@ -246,7 +290,7 @@ pub fn pick_cond(rate_limited: bool) -> &'static str {
 
 /// One worker: the subscription is a single rate-limited resource.
 async fn worker(app: Arc<App>) {
-    let c = db::open(&app.db_path).expect("open database");
+    let c = db::open_checked(&app.db_path).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(78) });
     loop {
         // Subscribe before looking, so a job queued during the lookup still wakes us.
         let mut woke = app.changed.subscribe();

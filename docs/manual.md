@@ -126,6 +126,16 @@ The left rail switches pages. Most pages have a list column, a main view, and so
 | Innovation | New ideas |
 | Business and growth | Research topics |
 
+## Backups and restore
+
+- Before any update that changes the database, the daemon writes a copy to the data folder's `backups/` (private files, the three newest kept). The data folder, the database and its WAL are readable only by you.
+- **Restore a backup:**
+  1. `systemctl --user stop posd`
+  2. `posd restore ~/.local/share/personal-os/backups/<the backup>`
+  3. `systemctl --user start posd`
+- Do not copy a backup over `posd.db` by hand: a leftover WAL would replay the newer data over it.
+- If the daemon will not start after an update, read `~/.local/share/personal-os/last-error` and `journalctl --user -u posd`. A database from a newer version is refused on purpose; restore an older backup or update the app.
+
 ## Limits and safety
 
 - Background work pauses when usage is low, when the daily budget is used up, or when too many results wait for a score. The usage pause is the Claude subscription's, so it does not apply while jobs run on an OpenCode model. Your own tasks and chat always run.

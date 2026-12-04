@@ -134,7 +134,7 @@ pub fn creative_path(data: &std::path::Path, job_id: i64) -> std::path::PathBuf 
 }
 
 pub async fn executor(app: Arc<App>) {
-    let c = db::open(&app.db_path).expect("open database");
+    let c = db::open_checked(&app.db_path).unwrap_or_else(|e| { eprintln!("actions: {e}"); std::process::exit(78) });
     loop {
         let late = db::setting_i64(&c, "post_late_hours");
         for a in list(&c, "a.state='scheduled' AND a.run_at<=?1 ORDER BY a.run_at", [db::now()]).unwrap_or_default() {
@@ -182,9 +182,16 @@ async fn video_task(app: Arc<App>, a: Action) {
     let id = a.id;
     let res = tokio::task::spawn_blocking(move || run_video(&dbp, &data, &a)).await.unwrap_or_else(|e| Err(connectors::PostError::Unknown(e.to_string())));
     let (state, result, error) = outcome(res);
-    if let Ok(c) = db::open(&app.db_path) {
-        let _ = c.execute("UPDATE actions SET state=?1, result=?2, error=?3, executed_at=?4 WHERE id=?5 AND state='executing'", params![state, result, error, db::now(), id]);
-        db::event(&c, None, &format!("action_{state}"), &format!("post #{id}: {}", result.or(error).unwrap_or_default().chars().take(200).collect::<String>()));
+    // This write is the only record of a post's terminal state; an open error is never swallowed.
+    match db::open_checked(&app.db_path) {
+        Ok(c) => {
+            let _ = c.execute("UPDATE actions SET state=?1, result=?2, error=?3, executed_at=?4 WHERE id=?5 AND state='executing'", params![state, result, error, db::now(), id]);
+            db::event(&c, None, &format!("action_{state}"), &format!("post #{id}: {}", result.or(error).unwrap_or_default().chars().take(200).collect::<String>()));
+        }
+        Err(e) => {
+            let _ = std::fs::write(app.data.join("last-error"), format!("post #{id} finished ({state}) but the database could not be opened: {e}"));
+            eprintln!("post #{id} finished ({state}) but the database could not be opened: {e}");
+        }
     }
     app.notify();
 }
@@ -196,7 +203,7 @@ pub const MAX_VIDEO_BYTES: u64 = 20 << 20;
 /// definite; only the final `LINKEDIN_CREATE_VIDEO_POST` can be ambiguous.
 fn run_video(db_path: &std::path::Path, data: &std::path::Path, a: &Action) -> Result<String, connectors::PostError> {
     use connectors::PostError::Failed;
-    let c = db::open(db_path).map_err(|e| Failed(e.to_string()))?;
+    let c = db::open_checked(db_path).map_err(Failed)?;
     let step = |s: &str| { let _ = c.execute("UPDATE actions SET step=?1 WHERE id=?2", params![s, a.id]); };
     let id = a.deliverable_id.ok_or_else(|| Failed("no video is attached".into()))?;
     let (path, mime, _) = crate::studio::deliverable(&c, data, id).ok_or_else(|| Failed("the video file is missing".into()))?;
@@ -285,19 +292,25 @@ mod tests {
     }
 
     #[test]
-    fn open_backfills_action_kinds_once() {
+    fn v2_backfills_a_legacy_action_kind() {
+        // A pre-v5 database with no `kind` column and user_version 0, built by hand.
         let dir = std::env::temp_dir().join(format!("posd-kind-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("posd.db");
         {
-            let c = db::open(&p).unwrap();
-            c.execute("INSERT INTO actions(platform,text,run_at,created_at,deliverable_id) VALUES('linkedin','hi',0,0,7)", []).unwrap();
-            c.execute("INSERT INTO actions(platform,text,run_at,created_at) VALUES('x','hi',0,0)", []).unwrap();
+            let c = rusqlite::Connection::open(&p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE actions(id INTEGER PRIMARY KEY, job_id INTEGER, platform TEXT NOT NULL, text TEXT NOT NULL, title TEXT, subreddit TEXT, run_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'scheduled', result TEXT, error TEXT, created_at INTEGER NOT NULL, executed_at INTEGER, deliverable_id INTEGER);
+                 INSERT INTO actions(platform,text,run_at,created_at,deliverable_id) VALUES('linkedin','hi',0,0,7);
+                 INSERT INTO actions(platform,text,run_at,created_at) VALUES('x','hi',0,0);",
+            )
+            .unwrap();
         }
-        let c = db::open(&p).unwrap();
+        let c = db::open_owner(&p).unwrap();
         let kinds: Vec<String> = list(&c, "1 ORDER BY a.id", []).unwrap().into_iter().map(|a| a.kind.unwrap_or_default()).collect();
         assert_eq!(kinds, vec!["image", "text"], "a studio image post keeps its image");
+        assert_eq!(db::schema_version(&c).0, db::target_version());
         std::fs::remove_dir_all(&dir).ok();
     }
 

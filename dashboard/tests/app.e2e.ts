@@ -22,9 +22,11 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await expect(screen.getByText('Nothing needs you.')).toBeVisible()
   })
 
-  test('the API refuses requests without the X-POS header', async ({ app }) => {
+  test('the API refuses requests without the X-POS header, and reports the schema version', async ({ app }) => {
     const r = await fetch(`${app.baseUrl}/api/status`)
     expect(r.status).toBe(403)
+    const s = await call(app.baseUrl, '/status')
+    expect(s.schema.version).toBe(s.schema.target)
   })
 
   test('a chat reply shows proposal cards; rejecting asks for a reason and stores it', async ({ app, screen, browser }) => {

@@ -20,9 +20,13 @@ After=network-online.target
 [Service]
 ExecStart=$ROOT/daemon/target/release/posd serve
 Environment=PATH=%h/.local/bin:$NODE_DIR:/usr/local/bin:/usr/bin:/bin
+# The data folder, DB and backups are private to the author (the DB holds private context).
+UMask=0077
 Environment=POS_DASHBOARD=$ROOT/dashboard/dist
 Restart=on-failure
 RestartSec=10
+# A refused database (a newer build's) exits 78; do not loop over it.
+RestartPreventExitStatus=78
 # Stopping the service kills every agent process it started.
 KillMode=control-group
 # A runaway studio render can't take the whole machine down (the render itself is killed first).

@@ -179,10 +179,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("posd.db");
         for _ in 0..3 {
-            let c = db::open(&p).unwrap();
+            let c = db::open_owner(&p).unwrap();
             assert_eq!(list(&c, "1").unwrap().len(), 8, "three opens still seed eight rows");
         }
-        let c = db::open(&p).unwrap();
+        let c = db::open_owner(&p).unwrap();
         let due = list(&c, "next_at<=?1 AND enabled=1").map(|v| v.iter().filter(|a| a.next_at <= db::now()).count()).unwrap_or(0);
         assert!(due <= 1, "an upgrade must not fire every department at once");
         std::fs::remove_dir_all(&dir).ok();
