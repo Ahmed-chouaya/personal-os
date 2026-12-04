@@ -69,6 +69,8 @@ pub async fn serve(app: Arc<App>) {
         .route("/docs", get(list_docs))
         .route("/docs/{name}", get(get_doc))
         .route("/analytics", get(analytics))
+        .route("/themes", get(list_themes).post(create_theme))
+        .route("/themes/{slug}/delete", post(delete_theme))
         .route("/runtimes", get(runtimes))
         .route("/runtimes/recheck", post(recheck_runtimes))
         .route("/labels", get(list_labels).post(create_label))
@@ -93,11 +95,15 @@ pub async fn serve(app: Arc<App>) {
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/{id}", put(update_agent))
         .route("/agents/{id}/delete", post(delete_agent))
-        .route("/skills", get(list_skills))
+        .route("/skills", get(list_skills).post(create_skill))
+        .route("/skills/import", post(import_skill))
+        .route("/skills/{slug}", put(set_skill))
+        .route("/skills/{slug}/delete", post(delete_skill))
         .route("/sandbox/recheck", post(recheck_sandbox))
         .route("/ws", get(ws));
     let router = Router::new()
         .nest("/api", api)
+        .route("/themes/{file}", get(theme_css))
         .route("/creatives/{file}", get(creative))
         .route("/attachments/{job}/{n}", get(attachment))
         .route("/comment-attachments/{cid}/{n}", get(comment_attachment))
@@ -1470,6 +1476,48 @@ async fn analytics(State(app): S, Query(q): Query<HashMap<String, String>>) -> R
     })))
 }
 
+async fn list_themes(State(app): S) -> R {
+    Ok(Json(json!(crate::themes::list(&app.data))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewTheme {
+    name: String,
+    css: String,
+}
+
+async fn create_theme(State(app): S, Json(b): Json<NewTheme>) -> R {
+    let t = crate::themes::create(&app.data, &b.name, &b.css).map_err(|e| conflict(e))?;
+    db::event(&app.db.lock().unwrap(), None, "theme", &format!("theme {} imported", t.slug));
+    app.notify();
+    Ok(Json(json!({"slug": t.slug, "name": t.name, "contrast": t.contrast})))
+}
+
+async fn delete_theme(State(app): S, Path(slug): Path<String>) -> R {
+    crate::themes::delete(&app.data, &slug).map_err(|e| conflict(e))?;
+    db::event(&app.db.lock().unwrap(), None, "theme", &format!("theme {slug} removed"));
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+/// The imported CSS a `<link>` loads. Same-origin static, so no X-POS header; the path is checked
+/// against the themes folder and the response is never sniffed.
+async fn theme_css(State(app): S, Path(file): Path<String>) -> Response {
+    let slug = file.strip_suffix(".css").unwrap_or(&file);
+    let Some(path) = crate::themes::css_path(&app.data, slug) else {
+        return (StatusCode::NOT_FOUND, "no such theme").into_response();
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "no-cache"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "no such theme").into_response(),
+    }
+}
+
 /// The three documents the Docs page may read. The name maps to an enum, never to a path segment.
 #[derive(Clone, Copy)]
 enum Doc { Goals, Memory, Manual }
@@ -2496,22 +2544,72 @@ async fn delete_agent(State(app): S, Path(id): Path<i64>) -> R {
 }
 
 async fn list_skills(State(app): S) -> R {
-    let out: Vec<Value> = std::fs::read_dir(app.data.join("skills"))
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| {
-                    let meta: Value = serde_json::from_str(&std::fs::read_to_string(e.path().join(".pos-skill.json")).ok()?).ok()?;
-                    Some(json!({
-                        "slug": e.file_name().to_string_lossy(),
-                        "enabled": meta["enabled"] == true,
-                        "licence": meta["licence"].as_str().unwrap_or(""),
-                        "note": meta["note"].as_str().unwrap_or(""),
-                    }))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(Json(json!(out)))
+    Ok(Json(json!(crate::skills::list(&app.data))))
+}
+
+#[derive(Deserialize)]
+struct SkillBody {
+    enabled: bool,
+}
+
+async fn set_skill(State(app): S, Path(slug): Path<String>, Json(b): Json<SkillBody>) -> R {
+    crate::skills::set_enabled(&app.data, &slug, b.enabled).map_err(|e| conflict(e))?;
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewSkill {
+    slug: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    instructions: String,
+}
+
+async fn create_skill(State(app): S, Json(b): Json<NewSkill>) -> R {
+    crate::skills::create(&app.data, &b.slug, &b.name, &b.description, &b.instructions).map_err(|e| conflict(e))?;
+    db::event(&app.db.lock().unwrap(), None, "skill", &format!("skill {} created", b.slug));
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportSkill {
+    path: String,
+    slug: String,
+}
+
+async fn import_skill(State(app): S, Json(b): Json<ImportSkill>) -> R {
+    let path = std::path::PathBuf::from(b.path.trim());
+    let slug = b.slug.trim().to_string();
+    if !path.is_absolute() {
+        return Err(bad("the folder path must be absolute"));
+    }
+    let data = app.data.clone();
+    let s2 = slug.clone();
+    tokio::task::spawn_blocking(move || crate::skills::import(&data, &path, &s2))
+        .await
+        .map_err(|e| err(e.to_string()))?
+        .map_err(|e| conflict(e))?;
+    db::event(&app.db.lock().unwrap(), None, "skill", &format!("skill {slug} imported"));
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn delete_skill(State(app): S, Path(slug): Path<String>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        if let Some(agent) = crate::skills::named_by_agent(&c, &slug).map_err(|e| conflict(e))? {
+            return Err(conflict(format!("{agent} names this skill; remove it there first")));
+        }
+    }
+    crate::skills::delete(&app.data, &slug).map_err(|e| conflict(e))?;
+    db::event(&app.db.lock().unwrap(), None, "skill", &format!("skill {slug} removed"));
+    app.notify();
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn recheck_sandbox(State(app): S) -> R {

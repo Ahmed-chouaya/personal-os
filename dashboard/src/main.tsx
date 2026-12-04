@@ -5,12 +5,10 @@ import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import './index.css'
 import App from './App.tsx'
+import { initTheme } from './theme'
 
-// Follow the system theme, live.
-const media = matchMedia('(prefers-color-scheme: dark)')
-const apply = () => document.documentElement.classList.toggle('dark', media.matches)
-apply()
-media.addEventListener('change', apply)
+// System / Light / Dark / an imported theme (v5), applied before the first render.
+initTheme()
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

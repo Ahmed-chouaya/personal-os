@@ -16,6 +16,9 @@ git -C "$POS_PROJECTS_ROOT/hello" init -q -b main
 printf '# Hello\n\nA demo project.\n' > "$POS_PROJECTS_ROOT/hello/README.md"
 git -C "$POS_PROJECTS_ROOT/hello" add README.md
 git -C "$POS_PROJECTS_ROOT/hello" -c user.email=e2e@test -c user.name=e2e commit -qm first
+# A skill folder a test can import (outside the daemon's data folder).
+mkdir -p "$POS_PROJECTS_ROOT/import-skill"
+printf '%s\n' '---' 'name: Imported skill' 'description: Made for the e2e test' '---' '' 'Follow the steps.' > "$POS_PROJECTS_ROOT/import-skill/SKILL.md"
 "$ROOT/daemon/target/debug/posd" serve &
 PID=$!
 sleep 1

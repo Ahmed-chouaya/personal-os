@@ -12,7 +12,9 @@ mod pos;
 mod projects;
 mod runner;
 mod sched;
+mod skills;
 mod studio;
+mod themes;
 mod uploads;
 mod views;
 

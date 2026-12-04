@@ -160,6 +160,10 @@ export interface Issue {
 }
 
 /** v5 labels: a tag on issues. */
+export interface Theme { slug: string; name: string; contrast: number }
+
+export interface Skill { slug: string; title: string; note: string; enabled: boolean; licence: string; files: number; size: number }
+
 export interface Label { id: number; name: string; color: string; open_issues?: number }
 
 /** A page of issues; `next` is the cursor for "Load more" (null = no more). */

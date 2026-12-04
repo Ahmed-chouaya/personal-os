@@ -5,14 +5,15 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { toast } from 'sonner'
 import { Textarea } from '@/components/ui/textarea'
-import { api, type Agent, type Autopilot, type Label, type Project, type Runtimes, type Tool } from '../api'
+import { api, type Agent, type Autopilot, type Label, type Project, type Runtimes, type Skill, type Theme, type Tool } from '../api'
+import { useTheme, setTheme } from '../theme'
 import { ACTIONS, DEFAULTS, fromEvent, label, setBinding, setCapturing, setSingleKeys, text, useShortcuts, resetAll, resetBinding, type ActionId } from '../shortcuts'
 import type { PageProps } from '../App'
 import type { Catalog } from '../model-picker'
 import { appName, Column, Header, ListItem } from '../shell'
 import { Act, Dot, Kbd, Section, Segmented, useFetch, useOnline } from '../ui'
 
-const SECTIONS = [['general', 'General'], ['runtimes', 'Runtimes'], ['schedules', 'Schedules'], ['accounts', 'Accounts and permissions'], ['goals', 'Goals and memory'], ['labels', 'Labels'], ['shortcuts', 'Shortcuts']] as const
+const SECTIONS = [['general', 'General'], ['appearance', 'Appearance'], ['runtimes', 'Runtimes'], ['schedules', 'Schedules'], ['accounts', 'Accounts and permissions'], ['goals', 'Goals and memory'], ['labels', 'Labels'], ['skills', 'Skills'], ['shortcuts', 'Shortcuts']] as const
 
 export default function Settings({ tick, param, status }: PageProps) {
   const sec = SECTIONS.find(([id]) => id === param)?.[0] ?? 'general'
@@ -27,9 +28,11 @@ export default function Settings({ tick, param, status }: PageProps) {
           {sec === 'general' && <General tick={tick} />}
           {sec === 'schedules' && <Schedules tick={tick} topics={status?.topics ?? []} />}
           {sec === 'runtimes' && <RuntimesPanel />}
+          {sec === 'appearance' && <Appearance />}
           {sec === 'accounts' && <Accounts tick={tick} />}
           {sec === 'goals' && <Files />}
           {sec === 'labels' && <Labels />}
+          {sec === 'skills' && <Skills />}
           {sec === 'shortcuts' && <Shortcuts />}
         </div></div>
       </section>
@@ -358,5 +361,95 @@ function RuntimesPanel() {
       <div className="flex items-center gap-3 pt-4"><Act variant="default" onRun={async () => recheck()}>Check again</Act>{busy && <span className="text-sm text-muted-foreground">Checking…</span>}<span className="text-sm text-muted-foreground">{f.data!.checked_at ? `Checked ${new Date(f.data!.checked_at * 1000).toLocaleTimeString()}` : 'Not checked yet.'}</span></div>
       <p className="pt-3 text-xs text-muted-foreground">The automatic sandbox canary is set by a run; this page's smoke test only proves bwrap works here.</p>
     </>}</Section>
+  </>
+}
+
+/** Skills are instructions an agent follows with its tools; they are not executed as programs. */
+function Skills() {
+  const f = useFetch<Skill[]>('/skills', 0)
+  const [name, setName] = useState('')
+  const [slug, setSlug] = useState('')
+  const [desc, setDesc] = useState('')
+  const [instructions, setInstructions] = useState('')
+  const [path, setPath] = useState('')
+  const [slug2, setSlug2] = useState('')
+  const [msg, setMsg] = useState('')
+  const refresh = () => f.reload?.()
+  const create = () => api('/skills', 'POST', { slug, name, description: desc, instructions })
+    .then(() => { setMsg('Created, enabled.'); setName(''); setSlug(''); setDesc(''); setInstructions(''); refresh() }, e => setMsg(e.message))
+  const imp = () => api('/skills/import', 'POST', { path, slug: slug2 })
+    .then(() => { setMsg('Imported, disabled until you turn it on.'); setPath(''); setSlug2(''); refresh() }, e => setMsg(e.message))
+  const del = (s: Skill) => { if (confirm(`Delete the skill ${s.title}?`)) api(`/skills/${s.slug}/delete`, 'POST').then(refresh, e => setMsg(e.message)) }
+  return <>
+    <H2 lead="Instructions an agent follows when it uses the skill (with its own tools). Create one here, or import a folder that has a SKILL.md; an import lands disabled.">Skills</H2>
+    <Section f={f}>{() => <>
+      {(f.data ?? []).length === 0 && <p className="text-sm text-muted-foreground">No skills installed yet.</p>}
+      {(f.data ?? []).map(s => (
+        <Row key={s.slug} q={s.title} hint={`${s.slug}${s.note ? ` · ${s.note}` : ''} · ${s.files} file${s.files === 1 ? '' : 's'}, ${Math.max(1, Math.round(s.size / 1024))} KB`}>
+          <Switch aria-label={`Enable ${s.title}`} checked={s.enabled} onCheckedChange={v => api(`/skills/${s.slug}`, 'PUT', { enabled: v }).then(refresh, e => setMsg(e.message))} />
+          <Button variant="ghost" size="sm" onClick={() => del(s)}>Delete</Button>
+        </Row>
+      ))}
+      <div className="mt-5 grid gap-3 rounded-xl border p-4">
+        <h3 className="text-sm font-semibold">New skill</h3>
+        <div className="grid grid-cols-2 gap-2">
+          <Input aria-label="Skill name" placeholder="Name" value={name} onChange={e => { setName(e.target.value); if (!slug) setSlug(e.target.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32)) }} />
+          <Input aria-label="Skill slug" placeholder="slug" value={slug} onChange={e => setSlug(e.target.value)} />
+        </div>
+        <Input aria-label="Skill description" placeholder="One line: when to use it" value={desc} onChange={e => setDesc(e.target.value)} />
+        <Textarea aria-label="Skill instructions" rows={5} placeholder="The steps the agent follows." value={instructions} onChange={e => setInstructions(e.target.value)} />
+        <div><Act variant="default" onRun={async () => create()}>Create skill</Act></div>
+      </div>
+      <div className="mt-4 grid gap-3 rounded-xl border p-4">
+        <h3 className="text-sm font-semibold">Import from a folder</h3>
+        <p className="text-xs text-muted-foreground">The folder must contain a SKILL.md. Links are skipped; at most 100 files / 2 MB. It is copied into the app's data folder and starts disabled.</p>
+        <div className="grid grid-cols-[1fr_160px] gap-2">
+          <Input aria-label="Skill folder path" placeholder="/home/you/skills/my-skill" value={path} onChange={e => setPath(e.target.value)} />
+          <Input aria-label="Imported slug" placeholder="slug" value={slug2} onChange={e => setSlug2(e.target.value)} />
+        </div>
+        <div><Act onRun={async () => imp()}>Import</Act></div>
+      </div>
+      <p className="pt-3 text-sm text-muted-foreground" role="status">{msg}</p>
+    </>}</Section>
+  </>
+}
+
+/** System / Light / Dark plus imported CSS. A theme is trusted UI code; import only what you read. */
+function Appearance() {
+  const choice = useTheme()
+  const themes = useFetch<Theme[]>('/themes', 0)
+  const [name, setName] = useState('')
+  const [css, setCss] = useState(':root {\n  --background: #001122;\n  --foreground: #ffffff;\n}\n')
+  const [msg, setMsg] = useState('')
+  const pick = (slug: string) => { setTheme(slug); setMsg(`Applied ${slug}.`) }
+  const imp = () => api<{ slug: string; name: string; contrast: number }>('/themes', 'POST', { name, css })
+    .then(t => { setTheme(t.slug); setMsg(`Imported ${t.name} (${t.contrast.toFixed(1)}:1) and applied it.`); setName(''); themes.reload?.() }, e => setMsg(e.message))
+  const del = (t: Theme) => { if (confirm(`Delete the theme ${t.name}?`)) api(`/themes/${t.slug}/delete`, 'POST').then(() => { if (choice === t.slug) setTheme('system'); themes.reload?.() }, e => setMsg(e.message)) }
+  const file = (f: File | undefined) => { if (f) void f.text().then(setCss) }
+  return <>
+    <H2 lead="How the dashboard looks. A theme only restyles; importing one is trusting its CSS. The three built-ins follow your system setting when asked.">Appearance</H2>
+    <div className="flex flex-wrap gap-2">
+      {(themes.data ?? []).filter(t => ['system', 'light', 'dark'].includes(t.slug)).map(t => (
+        <Button key={t.slug} variant={choice === t.slug ? 'default' : 'outline'} onClick={() => pick(t.slug)}>{t.name}</Button>
+      ))}
+    </div>
+    <h3 className="mt-5 text-sm font-semibold">Imported</h3>
+    {(themes.data ?? []).filter(t => !['system', 'light', 'dark'].includes(t.slug)).length === 0 && <p className="text-sm text-muted-foreground">None yet.</p>}
+    <div className="mt-2 divide-y">
+      {(themes.data ?? []).filter(t => !['system', 'light', 'dark'].includes(t.slug)).map(t => (
+        <Row key={t.slug} q={t.name} hint={`${t.slug} · ${t.contrast.toFixed(1)}:1 contrast`}>
+          <Button variant={choice === t.slug ? 'default' : 'outline'} size="sm" onClick={() => pick(t.slug)}>{choice === t.slug ? 'Applied' : 'Apply'}</Button>
+          <Button variant="ghost" size="sm" onClick={() => del(t)}>Delete</Button>
+        </Row>
+      ))}
+    </div>
+    <div className="mt-5 grid gap-2 rounded-xl border p-4">
+      <h3 className="text-sm font-semibold">Import a theme</h3>
+      <p className="text-xs text-muted-foreground">CSS only, up to 100 KB. It must set --background and --foreground on :root (contrast at least 4.5:1). No at-rules, urls or HTML.</p>
+      <div className="flex gap-2"><Input aria-label="Theme name" placeholder="Ocean" value={name} onChange={e => setName(e.target.value)} /><input type="file" accept=".css,text/css" aria-label="Theme file" onChange={e => { file(e.target.files?.[0]); e.target.value = '' }} className="text-sm" /></div>
+      <Textarea aria-label="Theme CSS" rows={7} value={css} onChange={e => setCss(e.target.value)} className="font-mono text-xs" />
+      <div><Act variant="default" onRun={async () => imp()}>Import and apply</Act></div>
+    </div>
+    <p className="pt-3 text-sm text-muted-foreground" role="status">{msg}</p>
   </>
 }

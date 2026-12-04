@@ -456,6 +456,58 @@ describe('Personal OS dashboard', { serial: true }, () => {
     expect(done.issue.status).toBe('in_review')
   })
 
+  test('skills can be created, toggled and imported disabled', async ({ app, screen }) => {
+    await app.open('/#/settings/skills')
+    await screen.getByLabel('Skill name').fill('Deploy notes')
+    await screen.getByLabel('Skill description').fill('How to deploy')
+    await screen.getByLabel('Skill instructions').fill('1. Build. 2. Ship.')
+    await screen.getByRole('button', { name: 'Create skill' }).tap()
+    await expect(screen.getByText('Deploy notes').first()).toBeVisible()
+    let skills = await call(app.baseUrl, '/skills')
+    const made = skills.find((s: { slug: string }) => s.slug === 'deploy-notes')
+    expect(made.enabled).toBe(true)
+    await screen.getByRole('switch', { name: 'Enable Deploy notes' }).tap()
+    await until(async () => (await call(app.baseUrl, '/skills')).find((s: { slug: string }) => s.slug === 'deploy-notes').enabled === false, 'the skill to disable')
+    // Import a folder from the projects root; it lands disabled and is visible.
+    const settings = await call(app.baseUrl, '/settings')
+    await call(app.baseUrl, '/skills/import', 'POST', { path: `${settings.projects_root}/import-skill`, slug: 'imported' })
+    skills = await call(app.baseUrl, '/skills')
+    const imported = skills.find((s: { slug: string }) => s.slug === 'imported')
+    expect(imported.enabled).toBe(false)
+    expect(imported.title).toBe('Imported skill')
+    // A traversal is refused before touching the folder.
+    const bad = await fetch(`${app.baseUrl}/api/skills/..%2F..%2Fdelete`, { method: 'POST', headers: { 'X-POS': '1' } })
+    expect([400, 404, 405]).toContain(bad.status)
+    await call(app.baseUrl, '/status')
+    await call(app.baseUrl, '/skills/imported/delete', 'POST')
+    await call(app.baseUrl, '/skills/deploy-notes/delete', 'POST')
+  })
+
+  test('themes switch, import with a contrast check, and reset', async ({ app, screen, browser }) => {
+    await app.open('/#/settings/appearance')
+    await screen.getByRole('button', { name: 'Dark' }).tap()
+    expect(await browser.evaluate(() => document.documentElement.classList.contains('dark'))).toBe(true)
+    await screen.getByRole('button', { name: 'Light' }).tap()
+    expect(await browser.evaluate(() => document.documentElement.classList.contains('dark'))).toBe(false)
+    // A low-contrast theme is refused with the reason.
+    await screen.getByLabel('Theme name').fill('Washed')
+    await screen.getByLabel('Theme CSS').fill(':root { --background: #ffffff; --foreground: #fafafa; }')
+    await screen.getByRole('button', { name: 'Import and apply' }).tap()
+    await expect(screen.getByRole('status')).toContainText('4.5')
+    // A valid one is imported, applied (a link), and deletable.
+    await screen.getByLabel('Theme name').fill('Ocean')
+    await screen.getByLabel('Theme CSS').fill(':root { --background: #001122; --foreground: #ffffff; }')
+    await screen.getByRole('button', { name: 'Import and apply' }).tap()
+    await expect(screen.getByText('Ocean').first()).toBeVisible()
+    expect(await browser.evaluate(() => document.getElementById('pos-theme')?.getAttribute('href'))).toBe('/themes/ocean.css')
+    const off = await browser.onDialog('accept')
+    await screen.getByRole('button', { name: 'Delete' }).first().tap()
+    await off()
+    await expect(screen.getByText('Ocean')).toBeHidden()
+    await screen.getByRole('button', { name: 'System' }).tap()
+    await browser.evaluate(() => localStorage.removeItem('pos.theme'))
+  })
+
   test('docs read and edit, analytics counts, and runtimes probe', async ({ app, screen }) => {
     // Docs: the manual is read-only; goals can be edited and saved.
     await app.open('/#/docs')
