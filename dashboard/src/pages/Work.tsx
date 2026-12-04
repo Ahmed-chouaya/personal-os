@@ -120,7 +120,8 @@ export default function Work({ tick, nav, param, status: _s, runSteps }: PagePro
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tick, key])
 
-  const choose = (b: Builtin) => { setBuiltin(b); setViewId(null); setBoard(false); setLabel('none'); setQ(''); setSel(null); setErr('') }
+  // Switching filters keeps the layout: only a saved view imposes its own list/board mode.
+  const choose = (b: Builtin) => { setBuiltin(b); setViewId(null); setLabel('none'); setQ(''); setSel(null); setErr('') }
   const chooseView = (v: SavedView) => { setViewId(v.id); setBoard(v.mode === 'board'); setLabel('none'); setQ(''); setSel(null); setErr('') }
 
   // B toggles List/Board, only when typing is not happening and single keys are on.

@@ -407,6 +407,10 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await app.open('/#/team')
     await app.open('/#/work')
     await expect(screen.getByText('To do').first()).toBeVisible()
+    // Switching built-in filters keeps the board too (it is a layout, not a per-filter choice).
+    await screen.getByRole('button', { name: /^Inbox/ }).first().tap()
+    await expect(screen.getByText('To do').first()).toBeVisible()
+    await expect(screen.getByRole('button', { name: 'Board' })).toHaveAttribute('aria-pressed', 'true')
     // Paging: a cursor walks the table once, with no repeated ids.
     const seen = new Set<number>()
     let before: number | null = null
