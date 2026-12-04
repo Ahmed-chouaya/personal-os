@@ -1,142 +1,127 @@
-# v5 phase 2 follow-up: versioned migration (draft)
+# v5 phase 2 follow-up: versioned migration (draft 3, review-resolved)
 
-* **Status:** Draft 2 after a security review (§Resolutions); an integration review is still folding
-  in. Needs the author's go.
-* **Why now:** `db::open` runs `SCHEMA` + an unversioned `migrate()` on **every** open, with
-  `ALTER`s that fail harmlessly and a settings-marker seed. That carried phase 1; the next specs
-  (Projects, labels, views) rewrite rows and add indexed queries, and a half-applied rewrite on a
-  crash would be data loss. This spec makes upgrades explicit and reversible before that work.
-* **Precondition:** phase 2 slice 1 built; 73 cargo + 24 e2e green.
+* **Status:** Draft 3: security and integration reviews resolved (§Resolutions). Needs the author's
+  go. Scope cut to the small core: version + transactional steps + refusal; a backup is
+  `VACUUM INTO` with prune-before-write, nothing more.
+* **Why:** `db::open` replays unguarded `ALTER`s and three data mutations on **every** connection.
+  Projects/labels/views will rewrite rows; a half-applied rewrite must be impossible.
 
-## Today's contract (what changes)
+## Today (accurate)
 
-* `open(path)`: WAL + busy timeout, `SCHEMA` (CREATE IF NOT EXISTS), `migrate()` (a list of
-  `ALTER`s + seeds), all on every connection open (~3 per boot and one per background task).
-* Nothing records a version; nothing refuses a database written by a **newer** binary; nothing
-  backs up before changing data; a failed step is skipped silently (`let _ =`).
-* The author's data is one file, `posd.db`, plus its WAL.
+`open(path)`: WAL + busy timeout, `SCHEMA` (CREATE IF NOT EXISTS + indexes — the bodies already lag
+the ALTERs), `migrate()` (ALTERs with `let _ =`, the `actions.kind` backfill, the autopilot seed from
+`every.*`, two built-in agent inserts). Four connections at boot (serve, scheduler, worker, actions)
+plus one per video task; every one performs the DDL/data writes. `mem()` rebuilds it by hand for
+tests.
 
 ## Design
 
-### Version and steps
+### Versions and steps
 
-* The database version lives in **`PRAGMA user_version`** (an integer in the SQLite header, no
-  table to migrate first). `MIGRATIONS: &[(i64, &str)]` in `db.rs` is the ordered list; each step
-  carries a version. A step is a **single transaction**; on error the transaction rolls back and
-  the open **fails with a plain message** (never a silent skip).
-* **v1 is structure only** (`data: false`): `CREATE … IF NOT EXISTS` + guarded `ALTER`s (a
-  `PRAGMA table_info` check before each). Every seed and backfill that `migrate()` does today
-  (`actions.kind`, the autopilot seed, the built-in agents) moves to **v2 (`data: true`)**, which
-  therefore takes a backup first. A test opens a pre-backfill DB and proves v1 leaves
-  `actions.kind IS NULL` untouched.
-* New steps are appended with their own version; `user_version` is set in the same transaction as
-  the step. A startup with `user_version` equal to the binary's target does nothing.
-* **Two entry points.** `open_owner(path)` takes `<data>/.migrate.lock` with `flock`, backs up and
-  applies; `serve` and `posd add` call it. `open_checked(path)` never migrates: it refuses when
-  `user_version != TARGET` and is what every other call site uses (worker, scheduler, actions,
-  autopilots, tests). `apply` re-reads `user_version` **inside** the `BEGIN IMMEDIATE`, not before
-  it. A newer binary run as `posd add` while an older `serve` is up therefore refuses instead of
-  migrating a live file under old code.
+* `user_version` holds the version. `enum Step { Sql(&'static str), Fn(fn(&Connection) -> rusqlite::Result<()>) }`
+  (step 1 is Rust: the guarded ALTERs + seeds are not pure SQL), and
+  `MIGRATIONS: &[(i64, Step, bool /*data*/)]` strictly increasing from 1 (tested).
+  `TARGET_VERSION = MIGRATIONS.last().0` (derived, never hand-written).
+* **`SCHEMA` becomes the first statement inside v1**, after the refusal below. The CREATE bodies are
+  **frozen at v1**; every later table/column is a new step. (Today `SCHEMA` runs before any check,
+  so an older binary would write DDL into a newer DB.)
+* **v1 (`data: true` when this is a legacy DB):** `SCHEMA` + guarded `ALTER`s (`PRAGMA table_info`
+  before each) + the seeds (autopilot seed from `every.*`/`brief_hour`, the two agents, the
+  `autopilots_seeded` marker), and a `seeded`/`migrated` event. **v2 (`data: true`):** the
+  `actions.kind` backfill, moved out of v1 so a restore of pre-backfill data still runs it.
+* **Fresh file** (no tables in `sqlite_master`): v1 runs, then `user_version = TARGET` — a new
+  install never replays old data steps and never backs up an empty DB.
+* **Legacy** = `user_version = 0` **and** `sqlite_master` has tables; v1 runs identically and
+  takes the backup. The rule is written down so two builds cannot differ.
+* A step is one **`BEGIN IMMEDIATE`** around the whole run (not per step), so the write lock is
+  held from the first version read; `user_version` is re-read **inside** it and the run returns
+  quietly when another process already did it. The owner connection uses a 30 s busy timeout.
+  (A deferred transaction upgrading after the guard read hits `SQLITE_BUSY_SNAPSHOT`, which the busy
+  handler does not retry.)
 
-### Backup before any step that changes data
+### Two entry points
 
-* `rusqlite` gains the **`backup` feature**; `open_owner` makes an **online backup** with
-  `Connection::backup` to `<data>/backups/posd-<unix time>-v<from>.db` before any `data: true`
-  step. The DB is first checked with `PRAGMA quick_check`: a damaged file is not migrated at all
-  (refuse, name the folder, write the error).
-* **Backup files are written safely:** the folder is created then `chmod 0700`; the file is
-  `File::create_new` with mode `0600` (a same-second collision is an error, never an overwrite),
-  written to `<name>.tmp`, verified (opens, `integrity_check`, contains the newest row from a DB
-  with uncheckpointed WAL), then renamed; a failed write is deleted.
-* **Retention runs before every attempt and after every outcome**, success or failure: the 5
-  newest, and a backup for the same `(from, to)` is reused when it verifies. **Three consecutive
-  failed attempts for the same pair refuse the daemon** instead of a full copy every 10 s (the
-  service restarts on failure); the counter is a file in the backup folder, so it survives an
-  unopenable DB.
-* If the backup fails, the migration does not run (fail closed), and the message names the folder.
-* **Disk:** `df` is checked on **both** the DB folder and the backup folder (they may differ),
-  each needing **3×** the DB size; `df` unavailable means fail closed.
-* **Permissions are part of this step:** the data dir and subfolders `0700`, `posd.db`, `-wal`
-  and `-shm` `0600`, asserted by a test; `install.sh` sets `UMask=0077` in the unit. (Today's
-  `0644` DB and WAL are the real leak; a 0600 backup in a 0755 folder is cosmetic.)
-* `POS_BACKUP_DIR` and `POS_NO_BACKUP` are honored only under the existing e2e predicate
-  (`POS_E2E=1` **and** `POS_CLAUDE` set, `sandbox_on()`); outside it they are ignored with a
-  warning, and a backup dir outside `<data>` is refused. The resolved folder is logged on open.
-
-### Newer database than the binary
-
-* If `user_version > TARGET`, the open **fails**: "This database was written by a newer Personal
-  OS (vX); update the app or run `posd restore <backup>`." No downgrade, no write. The message goes
-  to stderr **and** `<data>/last-error`, and the process exits `EX_CONFIG` (78); the install unit
-  gets `RestartPreventExitStatus=78`, so systemd stops looping and the journal keeps one readable
-  line. The manual says where to look (`journalctl --user -u posd`, `<data>/last-error`).
-
-### Recovery
-
-* A crash inside a step leaves the transaction rolled back (SQLite guarantees that); the next
-  start re-runs the same step. A crash between SQLite commits and later files is not possible
-  because the version commits with the step.
-* **Restore is a command, not a recipe:** `posd restore <backup>` takes the data lock, refuses if
-  any `-wal`/`-shm` sidecar exists or a `posd` pid is alive, deletes the sidecars **before** the
-  copy, copies with fsync + rename, then verifies `integrity_check` and `user_version <= TARGET`
-  and writes an event/`last-error` line. The manual calls the command; hand-copying is not
-  documented anywhere (a surviving newer WAL replays over the restored file and defeats the
-  version gate).
-
-## Code changes
-
-* `db.rs`: `MIGRATIONS`, `TARGET_VERSION = MIGRATIONS.last().0` (derived, never hand-maintained; a
-  test asserts versions are strictly increasing and equal their index), `apply(c, from)`,
-  `backup(c, dir, from) -> Result<PathBuf, String>`, `check_version(c)`; `open` becomes
-  `open(path) -> Result<Connection, String>` (call sites map the message) with the backup folder
-  from `POS_BACKUP_DIR` or `<data>/backups`.
-* **Every `db::open` call site** (main, worker, scheduler, actions ×4, autopilots, tests) moves to
-  `open_owner`/`open_checked` and handles the error. `actions.rs:185`'s `if let Ok(c)` block — which
+* `open_owner(path)`: `flock` on `<data>/.migrate.lock` (30 s timeout), backup, `BEGIN IMMEDIATE`,
+  re-read, apply, set the version **in the same transaction**. Used by `serve` and `posd add`.
+* `open_checked(path)`: never migrates; refuses when `user_version != TARGET`. Every other call
+  site (worker, scheduler, actions ×4, autopilots) and tests.
+* **Call sites are listed and converted:** `main.rs:92,104,114,149,249`; `actions.rs:137,185,199`;
+  `autopilots.rs:182,185`; plus the two file tests. `actions.rs:185`'s `if let Ok(c)` — which
   writes the terminal state of a possibly-published video post — must never swallow the error:
-  it writes `<data>/last-error` and an `action_unknown`-style event where the DB is readable, or a
-  loud stderr line plus `last-error` when it is not. A grep test bans plain `db::open(` outside
-  `db.rs`.
-* `install.sh`: unchanged (no data steps).
-* `GET /status` gains `schema: {version, target}` for visibility.
+  it writes `<data>/last-error` and an `action_unknown` event when it can, and a loud stderr line
+  when it cannot. A grep test bans plain `db::open(` outside `db.rs`.
+* `mem()` calls the private `apply(&c, 0, no_backups)` so all 12 test modules run the real step
+  list and end at `TARGET`.
+
+### Backup (the small version)
+
+* Before `BEGIN IMMEDIATE`, if `user_version < TARGET` and the DB is legacy, `VACUUM INTO
+  '<data>/backups/posd-<unix>s-<millis>-v<from>-to-v<to>.db'` on a **separate connection** (never
+  the migrating one). The destination is pre-created `create_new` mode `0600` in a `0700` folder
+  (collision → retry with `-1`); failure to create means no migration (fail closed). No `backup`
+  feature, no integrity scan — `VACUUM INTO` writes a consistent plain file and reports
+  `SQLITE_FULL` before any migration write.
+* **Prune before writing** (keep the newest 3); on a failed attempt the same backup is reused when
+  one for the same `(from,to)` already verifies. **Three consecutive failures for the same pair
+  refuse the daemon** (a counter file in the backup folder) instead of a copy every 10 s.
+* A `quick_check(1)` on the source before the backup: a damaged DB is not migrated (refuse, name
+  the folder, `last-error`).
+* `POS_BACKUP_DIR` is dropped (the e2e data folder is already temporary); there is no way to
+  disable the backup.
+
+### Refusal and failure
+
+* `user_version > TARGET`: no write at all (not even `SCHEMA`). One stderr line, `<data>/last-error`,
+  exit `EX_CONFIG` (78); the unit gets `RestartPreventExitStatus=78` so systemd stops looping. The
+  manual says to read `journalctl --user -u posd` and `<data>/last-error`.
+* Any step or backup failure: the transaction rolls back, version unchanged, one stderr line +
+  `last-error`, exit 78. The backup folder is named.
+* **Permissions, in the same step:** `<data>` and subfolders `0700`, `posd.db`/`-wal`/`-shm`
+  `0600` (today they are 0644), `UMask=0077` in `install.sh`, asserted by a test.
+
+### Restore
+
+`posd restore <backup>`: flock the data dir, refuse if a `posd` pid is alive or a `-wal`/`-shm`/
+`-journal` exists, delete the sidecars **before** the copy, copy with fsync + rename, then
+`integrity_check` and `user_version <= TARGET`, and a `restored` event or `last-error`. The manual
+gains a short "Backups and restore" section with the literal commands (stop the service, run the
+command, start it); hand-copying is not documented (a surviving newer WAL replays over the file).
 
 ## Tests
 
 **`cargo test`**
-* v1 on an empty file and on a phase-2 database: no data change, `user_version = 1`.
-* A synthetic step 2 that adds a table: applied once, version set, idempotent on reopen.
-* A failing step (bad SQL) rolls back and leaves the version unchanged; the next open retries.
-* A newer `user_version` is refused with the plain message.
-* The backup: created 0600, opens, integrity_ok, retained to 5, skipped for a non-data step,
-  and a migration does not run when the backup fails (read-only folder in a temp dir).
-* Free-space refusal with `POS_MIN_FREE_GB`-style override.
+* Versions strictly increasing, equal their index, `TARGET` derived.
+* v1 on an empty file and on a hand-built legacy DB (old CREATE bodies, `user_version = 0`): 8
+  autopilots, 2 agents, `user_version = TARGET`; a legacy `actions` row with `kind IS NULL` gets
+  `kind='image'` from **v2** (the old `actions.rs` re-open test is rewritten this way).
+* A synthetic failing step rolls back and keeps the version; the next open retries.
+* `user_version = TARGET + 1` refuses with the message (cargo test on a temp file; no e2e).
+* A second `open_owner` while one holds the lock returns after the first finished (flock + version
+  re-read), and `open_checked` refuses a version it does not know.
+* Backup: created 0600 inside a 0700 folder, contains the newest row of a DB with uncommitted-to-
+  main WAL frames (VACUUM INTO reads through the pager), prunes to 3 before writing, reuses a
+  matching pair, refuses after 3 failures, and a read-only backup folder blocks the migration.
+* Permissions: dirs 0700, DB/WAL 0600.
 
 **`npm run e2e`**
-* The e2e daemon starts on a fresh DB and `/api/status` reports the version.
-* A second e2e case opens the daemon on a copy with `user_version = target + 1` and expects the
-  daemon to exit with the message on stderr.
+* `/api/status` reports `schema: {version, target}` on a fresh DB (the only e2e change; the
+  process-level refusal stays in cargo/shell, because the harness has one app and a failing
+  `daemon.sh` fails the run).
 
-## Resolutions (security review, draft 2)
+## Resolutions (both reviews)
 
-Retention before/after every attempt with a reuse check and a 3-attempt fuse; every open call site
-handles a typed error (no silent skips, especially the video-post terminal write); data dirs 0700
-and DB/WAL 0600 plus `UMask=0077`; `open_owner` (flock) vs `open_checked`; v1 structure-only with
-the seeds/backfill in a `data: true` v2; seeds write an event and default to disabled when job
-history exists (a restore does not silently re-enable autonomous work); `posd restore` instead of
-a copy recipe; `EX_CONFIG` + `RestartPreventExitStatus` for a newer DB; a derived `TARGET_VERSION`;
-`quick_check` on the source; disk checked on both folders at 3×; safe backup files (0700 dir,
-0600 `create_new`, tmp+verify+rename); env overrides only under the e2e predicate; migration
-events plus `last-error` when the DB cannot be written.
+* Integration: `Step` enum (v1 is Rust); one `BEGIN IMMEDIATE` with an inside re-read; backup from a
+  separate connection before the lock; `SCHEMA` frozen inside v1 behind the gate; fresh DB jumps to
+  `TARGET`; legacy rule written down; `mem()` runs `apply`; the newer-version test moves to cargo;
+  the `actions` backfill test is rebuilt by hand; call sites listed; `VACUUM INTO` replaces the
+  backup feature/retention/integrity/disk/env subsystem (prune-before-write, 3 kept); the failure
+  story is truthful (exit 78 + `RestartPreventExitStatus`); the manual section is a command.
+* Security: no write on a newer DB (not even DDL); no silent skips anywhere; data dirs 0700 and
+  DB/WAL 0600 with `UMask=0077`; `posd restore` instead of a copy recipe; seeds are visible events;
+  `quick_check` before a data step; the backup failure is fail-closed; a restore cannot re-enable
+  autonomous work silently (seeds default `enabled = 0` when job history exists).
 
 ## Out of scope
 
-Schema changes themselves (Projects, labels, views come later and will add steps), a UI for
-backups, automatic restore, and downgrade support.
-
-## Review questions for the reviewers
-
-1. Is `user_version` the right place, given a legacy DB has 0 and the phase‑1 schema is unversioned
-   — how do we tell "v0 from before this feature" from "an empty file"?
-2. One owner vs every connection checking: what breaks with WAL and multiple processes?
-3. Does the online backup via rusqlite's `backup` cover WAL content, and what does `integrity_check`
-   cost on a 100 MB DB?
-4. Is failing the daemon the right downgrade answer, or should it start read-only?
+The schema changes themselves (Projects, labels, views add steps later), a UI for backups,
+automatic restore, downgrade, and the e2e harness rework.
