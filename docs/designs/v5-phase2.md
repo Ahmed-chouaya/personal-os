@@ -1,7 +1,6 @@
 # v5 phase 2: automation (draft 2, review-resolved)
 
-* **Status:** Draft 2 after an integration review. A security review is still folding in (its
-  findings will be marked as they land). Not approved for build.
+* **Status:** Draft 3: integration and security reviews resolved (§9). Not approved for build yet.
 * **First build:** **2.1 autopilots** and **2.2 the `pos` agent CLI**. The rest is §8, each its own
   spec.
 * **Precondition:** phase 1 + v4.8 built; 70 cargo + 22 e2e green.
@@ -34,8 +33,10 @@ CREATE TABLE IF NOT EXISTS autopilots(
   asserts exactly one row is due.
 * **Who writes what.** The **Schedules card writes the autopilot row**; the settings handler
   mirrors `autopilot → every.<kind>` (and `hour` → `brief_hour`) for the legacy readers
-  (`sched::build_prompt` still reads `every.drafts`), never the reverse. `brief_hour` in General
-  becomes a mirror of the brief row's hour.
+  (`sched::build_prompt` still reads `every.drafts`), never the reverse. The mirror updates
+  **`every_days` only**: `enabled`, `fail_streak` and `paused_reason` change only by a pause, the
+  card, or an explicit resume, so saving Settings cannot silently re-enable a paused autopilot.
+  `brief_hour` in General becomes a mirror of the brief row's hour.
 * **Due selection keeps today's preconditions.** `sched::next_due` is split into
   `sched::candidate(kind)` (the per-kind eligibility that exists today: research's longest-waiting
   unpaused topic and its cadence, drafts' commits since the last run, eng_review's active repo,
@@ -46,11 +47,15 @@ CREATE TABLE IF NOT EXISTS autopilots(
   `source='auto'` jobs exactly as today, plus `autopilot_id`.
 * **Agent rows** (`agent_id` set): one **rolling issue per autopilot** — reuse its issue while it
   is open (`status NOT IN ('done','cancelled')`), otherwise open a new one titled
-  `<Kind>: ongoing` with a short human description. The department's Rust-built prompt goes on the
-  **job** (`jobs.prompt`), never in the issue description, so the 20,000-character issue cap and
-  the edit path are untouched; the worker appends it to the agent's brief as "## This run's focus".
-  Enqueue is `issues::enqueue_run` (so every 409 applies) with `source='auto'`, `autopilot_id`,
-  and the budget/cap gates unchanged.
+  `<Kind>: ongoing` with a short human description. **Agent autopilots use a public-only prompt**
+  (`goals` "Public profile" plus the department's task; never memory, email, calendar or the
+  private goals sections — the same rule research and ideas follow). The prompt goes on the
+  **job** (`jobs.prompt`), never in the issue description, so the issue cap and edit path are
+  untouched; the worker appends it to the brief as "## This run's focus". A run's private context
+  comes only from `issues::brief` when the agent's own `private_context` is on, which the save
+  rules already limit to `none` agents. Enqueue is `issues::enqueue_run` (so every 409 applies)
+  with `source='auto'`, `autopilot_id`; the **gate is checked before the issue is created** and the
+  job counts toward the budget at creation, so an issue loop cannot bypass it.
 * **Pause on a streak.** A success clears `fail_streak`; a failure increments it; at **5**:
   `enabled=0, paused_reason="5 failed runs in a row"`, an event, and a Needs-you item. The
   accounting runs from **one helper** called on every terminal path: `finish` (success, failure,
@@ -58,7 +63,8 @@ CREATE TABLE IF NOT EXISTS autopilots(
   `db::recover`. A manual **Retry of an auto job becomes `source='user'`** and never touches the
   autopilot.
 * **Resume:** `enabled=1, fail_streak=0, next_at=now` (runs soon); the button says "Turn it back
-  on and run it soon".
+  on and run it soon". `every_days = 0` means disabled and is refused with `enabled = 1`; the due
+  query also treats 0 as never due.
 * **API:** `GET /autopilots`, `PUT /autopilots/{id}` (every_days 0..365 with **0 meaning
   `enabled=0`**, hour 0..23, enabled, agent), `POST /autopilots/{id}/resume`. An agent must exist;
   a workspace agent still needs the sandbox canary OK. Deleting an agent **clears
@@ -69,32 +75,55 @@ CREATE TABLE IF NOT EXISTS autopilots(
 
 ## 2. The `pos` agent CLI
 
-* **Channel:** a unix socket **inside the run's workspace** (`<ws>/.pos/pos.sock`, 0660), served by
-  a small router of its own (not the TCP `guard`: no Host/X-POS there, bearer token only). The
-  server task and socket live under a **Drop guard** (abort + unlink), created after
-  `studio::prepare` recreates the workspace and stopped on every terminal path.
-  `sun_path` is 108 bytes: `prepare` refuses with a clear message when the workspace path is too
-  long (`POS_CACHE_DIR` is short in practice).
-* **Token:** 32 bytes from `/dev/urandom`, hex; stored as `sha256(token)` in
-  `run_tokens(id, job_id, issue_id, token_sha256, calls, created_at)` (`calls` for the cap). **New
-  dependency: `sha2`** (pure Rust, no TLS) — decided here. Comparison is constant-time over the
-  digest.
+* **Channel:** a unix socket **inside the run's workspace** (`<ws>/.pos/pos.sock`), served by a
+  small router of its own (not the TCP `guard`: no Host/X-POS there, bearer token only).
+  `.pos` is **0700**, the socket and `.pos/run.json` **0600**; the accept loop checks
+  `SO_PEERCRED` and refuses any uid but the daemon's. The server task and socket live under a
+  **Drop guard** (revoke tokens, abort, unlink) on every terminal path; a bind error fails the run
+  closed with a clear message. `sun_path` is 108 bytes: `prepare` refuses when the workspace path
+  is too long (`POS_CACHE_DIR` is short in practice).
+* **Token:** 32 bytes from `/dev/urandom` (OsRng semantics), hex; stored as `sha256(token)` in
+  `run_tokens(id, job_id, issue_id, token_sha256, calls, bytes, created_at)`. **New dependency:
+  `sha2`** (pure Rust, no TLS) — decided here. Comparison is constant-time over the digest. Five
+  failed auths on a connection close it.
 * **Rules:** the router checks the bearer token, that the job is running, that the token's issue is
-  the target, and that the run was not cancelled. Revoked in `finish`, on cancel and in
-  `db::recover` (before classifying). **60 calls per run** (`calls` increments atomically; a 429
-  after).
+  the target, and that the run was not cancelled (an explicit cancel flag, not only `state`).
+  **Revocation is total:** `revoke_tokens(job)` runs first thing in `finish` (before the
+  usage-limit/early returns), from `cancel` (queued and connected), and in `db::recover`; it deletes
+  the rows. **60 calls / 40 MB / 20k comment characters per run.**
 * **The CLI** is a shell script `./pos` written by `studio::prepare` after `remove(&ws)`, chmod
   0755, using `curl --unix-socket` (present in both sandboxes). Commands:
   `pos comment "<text>"`, `pos attach <path>`, `pos status <todo|in_review|blocked|done>`.
-  `in_progress` and `cancelled` are refused (the agent cannot cancel the author's work). It reads
-  `.pos/run.json`; there is no flag to point it elsewhere (the token is already scoped to one issue,
-  so a nested agent gains nothing).
-* **Endpoints (socket only):** `POST /comment {body}` (1..10,000), `POST /attach {name, mime,
-  base64}` (≤ 20 MB, one file per call; stored as a comment attachment), `POST /status {status}`.
-  Every call writes an `issue_event` naming the run. The router has its own `DefaultBodyLimit`
-  (~28 MB for the base64 envelope).
+  **Shell rules:** no `eval` or `sh -c` with user text; the token goes through
+  `curl --config -` on stdin (never argv, which `/proc/*/cmdline` exposes); JSON bodies are built
+  with python3 `json.dumps` into a temp file and sent with `--data-binary @file`; paths come after
+  `--`; the token and `run.json` are never echoed. `in_progress` and `cancelled` are refused (the
+  agent cannot cancel the author's work). It reads `.pos/run.json`; there is no flag to point it
+  elsewhere.
+  **Scope of authority, stated plainly:** everything inside the sandbox shares the run's token
+  (a nested agent can read `run.json`); the token's boundary is the issue and the run, not the
+  process tree. No marker file pretends otherwise — the enforcement is in Rust.
+* **Endpoints (socket only):** `POST /comment {body}` (1..10,000), `POST /attach {base64}`,
+  `POST /status {status}`. Every call writes an `issue_event` naming the run.
+  * **Agent writes are labelled.** `comments` gains `source` ('author' | 'agent') and
+    `author_run_id`; socket writes go through a new `issues::add_run_comment`, never the author's
+    path. The Work timeline renders an agent comment as the run's (agent name, model, time), and
+    status changes made by a run say so. "Agents never act as the author" stays true in the data
+    and on screen.
+  * **Attach never trusts the client.** The daemon takes only the base64, sniffs it with
+    `uploads::detect` (image ≤ 5 MB, PDF ≤ 10 MB, text ≤ 200 KB; video is refused here — final
+    files go to `outputs/`), ignores any supplied name/mime, and serves every comment attachment
+    with `nosniff` plus the deliverable disposition rules.
+  * **Caps:** 60 calls **and 40 MB of attachment bytes and 20,000 comment characters per run**,
+    counted on entry (a failed request still counts), 429/413 above; `run_tokens` gains
+    `bytes` and stays pruned. The router has its own `DefaultBodyLimit` (12 MB) and a one-body
+    semaphore.
+  * The router is a dedicated `socket_router()`: exactly the three POST routes, an auth extractor
+    on each, no fallback, no `ServeDir`; unknown paths 404, GET 405, no token 401.
 * **Brief:** for `profile == 'workspace'` runs, `issues::brief` adds one line: "`./pos comment`,
   `./pos attach`, `./pos status` exist for progress and files (also put final files in `outputs/`)."
+  Comments in earlier runs are wrapped in `<data author="you|agent">` so a hostile comment is data,
+  and a run's own replies are marked too.
 * **No TCP**, so the v4.6 rule "the dashboard API is unreachable from the sandbox" stands.
 
 ## 3. Data and migration
@@ -138,6 +167,22 @@ follow-up spec) — this slice uses only the additive pattern that exists today.
 ## 7. Out of scope here
 
 §8, parallel workers, autopilot webhooks, any change to approvals or posts.
+
+## 9. Review resolutions
+
+* **Integration:** `kind UNIQUE` + an `autopilots_seeded` marker (3 opens test); staggered
+  `next_at` so an upgrade does not fire everything; `jobs.autopilot_id` for attribution; the
+  budget/inbox gates exclude `agent_run`; legacy preconditions (topic/commits/repo/github/brief
+  slot) survive via a split `sched::candidate`; one rolling issue per agent autopilot; a single
+  accounting helper on every terminal path; `sha2` + urandom; `./pos` written by `prepare`; a
+  socket router separate from `guard`; e2e seeds autopilots instead of `every.*`.
+* **Security:** public-only prompts for agent autopilots (no memory/email/calendar in an issue or
+  job prompt); comments gain `source`/`author_run_id` and are rendered as the run's; attach
+  sniffs bytes and uses `uploads::detect` caps (video refused); `.pos` 0700, socket and
+  `run.json` 0600, `SO_PEERCRED` uid check; token via `curl --config -`, never argv; the nested
+  marker is dropped and the shared authority stated; per-run byte and comment caps; mirror cannot
+  re-enable; `every_days=0` means disabled; the cancel flag and total revocation; auth-failure
+  rate limit; socket bind failure fails the run closed; comments wrapped as `<data>`.
 
 ## 8. Follow-up specs (in order)
 
