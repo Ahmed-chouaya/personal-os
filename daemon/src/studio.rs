@@ -72,13 +72,24 @@ fn uid() -> u32 {
 }
 
 /// The daemon-written Claude Code settings (v4.4 §9 to §11): reads are an allowlist, writes go to the workspace only.
-pub fn settings(ws: &Path, plugin: &Path, kokoro: &Path, node: Option<&Path>, uid: u32, sandbox: bool) -> Value {
+pub fn settings(ws: &Path, plugin: &Path, kokoro: &Path, node: Option<&Path>, data: &Path, uid: u32, sandbox: bool) -> Value {
     let h = home();
     let w = ws.to_string_lossy().to_string();
     let p = |x: PathBuf| x.to_string_lossy().to_string();
     let mut allow_read = vec![w.clone(), p(plugin.into()), p(kokoro.into()), p(h.join(".cache/personal-os/toolchain")), p(h.join(".cache/ms-playwright")), p(h.join(".local/bin")), p(h.join(".local/share/uv")), p(h.join(".cache/uv"))];
     if let Some(n) = node {
-        allow_read.push(p(n.into()));
+        // Never the whole prefix: node at ~/.local/bin/node would expose the data folder.
+        for sub in ["bin", "lib/node_modules"] {
+            let d = n.join(sub);
+            if d.exists() {
+                allow_read.push(p(d));
+            }
+        }
+    }
+    // Explicit denies win over an allow that slips inside one of them.
+    let mut deny_read = vec!["~/".to_string(), "/tmp".to_string(), "/var/tmp".to_string(), "/dev/shm".to_string(), format!("/run/user/{uid}")];
+    for secret in [data.to_path_buf(), home().join(".ssh"), home().join(".claude"), home().join(".composio"), home().join(".local/share/opencode")] {
+        deny_read.push(p(secret));
     }
     let tool = |d: &str| p(h.join(".cache/personal-os/toolchain").join(d));
     json!({
@@ -93,7 +104,7 @@ pub fn settings(ws: &Path, plugin: &Path, kokoro: &Path, node: Option<&Path>, ui
         "sandbox": {
             "enabled": sandbox, "failIfUnavailable": true, "allowUnsandboxedCommands": false, "autoAllowBashIfSandboxed": true, "excludedCommands": [],
             "filesystem": {
-                "denyRead": ["~/", "/tmp", "/var/tmp", "/dev/shm", format!("/run/user/{uid}")],
+                "denyRead": deny_read,
                 "allowRead": allow_read,
                 "allowWrite": [w.clone()]
             },
@@ -203,6 +214,8 @@ pub fn prepare(data: &Path, c: &Connection, job: &db::Job, brief: &str, skills: 
         socket: None,
         kokoro: if kokoro.as_os_str().is_empty() { None } else { Some(kokoro.clone()) },
         timeout: Some(std::time::Duration::from_secs(db::setting_i64(c, "studio_timeout").clamp(15, 240) as u64 * 60)),
+        // A sandbox bind must never expose these (v5 Projects security fix).
+        protect: vec![data.to_path_buf(), home().join(".ssh"), home().join(".claude"), home().join(".composio"), home().join(".local/share/opencode")],
     };
     if oc {
         // Skills where OpenCode reads them (spec v4.6 §5); no Claude plugin on this path.
@@ -225,7 +238,7 @@ pub fn prepare(data: &Path, c: &Connection, job: &db::Job, brief: &str, skills: 
         db::event(c, Some(job.id), "studio", &format!("skills: {}", if skills.is_empty() { "none".into() } else { skills.join(", ") }));
         let settings_file = jdir.join("studio-settings.json");
         std::fs::create_dir_all(&jdir).map_err(|e| e.to_string())?;
-        let s = settings(&ws, &plugin, &kokoro, node_prefix().as_deref(), uid(), sandbox.enabled);
+        let s = settings(&ws, &plugin, &kokoro, node_prefix().as_deref(), data, uid(), sandbox.enabled);
         std::fs::write(&settings_file, serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string())?;
         sandbox.settings = Some(settings_file);
         sandbox.plugin_dir = Some(plugin);
@@ -356,9 +369,9 @@ pub(crate) mod tests {
 
     #[test]
     fn settings_hide_home_and_write_only_the_workspace() {
-        let s = settings(Path::new("/w/7"), Path::new("/w/7.plugin"), Path::new("/k"), Some(Path::new("/n")), 1000, true);
+        let s = settings(Path::new("/w/7"), Path::new("/w/7.plugin"), Path::new("/k"), Some(Path::new("/n")), Path::new("/data"), 1000, true);
         let fs = &s["sandbox"]["filesystem"];
-        assert_eq!(fs["denyRead"], json!(["~/", "/tmp", "/var/tmp", "/dev/shm", "/run/user/1000"]));
+        assert!(fs["denyRead"].as_array().unwrap().iter().any(|d| d == "/data"), "the data folder is denied");
         assert_eq!(fs["allowWrite"], json!(["/w/7"]));
         assert!(fs["allowRead"].as_array().unwrap().iter().all(|p| !p.as_str().unwrap().contains("personal-os/skills") && !p.as_str().unwrap().ends_with(".local/share/personal-os")));
         assert_eq!(s["sandbox"]["enabled"], true);

@@ -44,6 +44,9 @@ pub struct Sandbox {
     pub kokoro: Option<std::path::PathBuf>,
     /// The `studio_timeout` setting (v4.6): overrides the profile's default for studio runs.
     pub timeout: Option<Duration>,
+    /// Paths a sandbox bind must never expose (the data folder and secrets); an extra bind that is
+    /// an ancestor of one fails the run closed (v5 Projects security fix).
+    pub protect: Vec<std::path::PathBuf>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -325,7 +328,7 @@ pub async fn run(bin: &str, model: &str, effort: Option<&str>, kind: &str, profi
         // The daemon sandbox: bwrap + socat bridge + filtering proxy (spec v4.6 §4.1/§4.2).
         let s = studio.unwrap();
         let m = effort.map(|e| format!("{model}#{e}")).unwrap_or_else(|| model.to_string());
-        let argv = match crate::ocsandbox::argv(&s.workspace, s.socket.as_ref().unwrap(), bin, s.kokoro.as_deref().unwrap_or(Path::new("")), &m, oc_agent.as_ref().unwrap().name, oc_agent.as_ref().unwrap().config.as_str()) {
+        let argv = match crate::ocsandbox::argv(&s.workspace, s.socket.as_ref().unwrap(), bin, s.kokoro.as_deref().unwrap_or(Path::new("")), &s.protect, &m, oc_agent.as_ref().unwrap().name, oc_agent.as_ref().unwrap().config.as_str()) {
             Ok(a) => a,
             Err(e) => return Outcome::Crashed(e, RunResult::default()),
         };
@@ -684,7 +687,7 @@ not json
         }
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let sandbox = Sandbox { workspace: ws.clone(), enabled: crate::studio::sandbox_on(), settings: None, plugin_dir: None, socket: None, kokoro: None, timeout: None };
+        let sandbox = Sandbox { workspace: ws.clone(), enabled: crate::studio::sandbox_on(), settings: None, plugin_dir: None, socket: None, kokoro: None, timeout: None, protect: vec![] };
         assert!(!sandbox.enabled, "the e2e gate must be on for this test to be honest");
         let outcome = run(fake.to_str().unwrap(), "testprov/free", None, "studio", None, "hi", None, &[], Some(&sandbox), &ws, &dir, &Notify::new(), None, None).await;
         unsafe {

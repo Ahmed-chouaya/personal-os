@@ -249,7 +249,7 @@ use tokio::net::UnixStream;
 /// The bwrap argv for an OpenCode studio run, plus the `sh -c` composition (spec v4.6 §4.1/§4.2).
 /// Every bind is a host absolute path; the inner environment is built with --clearenv/--setenv.
 /// `cfg` is the `OPENCODE_CONFIG_CONTENT`; opencode is exec'd as pid 1 of the namespace.
-pub fn argv(ws: &Path, socket: &Path, oc_bin: &str, kokoro: &Path, model: &str, agent: &str, cfg: &str) -> Result<Vec<String>, String> {
+pub fn argv(ws: &Path, socket: &Path, oc_bin: &str, kokoro: &Path, protect: &[PathBuf], model: &str, agent: &str, cfg: &str) -> Result<Vec<String>, String> {
     let bwrap = PathBuf::from(std::env::var("POS_BWRAP").unwrap_or_else(|_| "/usr/bin/bwrap".into()));
     let socat = PathBuf::from(std::env::var("POS_SOCAT").unwrap_or_else(|_| "/usr/bin/socat".into()));
     if !bwrap.exists() || !socat.exists() {
@@ -315,13 +315,32 @@ pub fn argv(ws: &Path, socket: &Path, oc_bin: &str, kokoro: &Path, model: &str, 
         p(ws),
         p(ws),
     ];
-    for ro in [oc_bin.parent().unwrap_or(Path::new("/")), node.as_deref().unwrap_or(Path::new("/nonexistent")), &home(".cache/ms-playwright"), &home(".cache/personal-os/toolchain"), &home(".local/bin"), &home(".local/share/uv"), &home(".cache/uv")] {
-        if ro.is_dir() {
-            a.extend(["--ro-bind".into(), p(ro), p(ro)]);
+    // Never bind a whole runtime prefix (node at ~/.local/bin/node would expose the data folder):
+    // only the binaries and the global node modules a run needs.
+    let mut ros: Vec<PathBuf> = vec![oc_bin.parent().unwrap_or(Path::new("/")).to_path_buf()];
+    if let Some(n) = node.as_deref() {
+        for sub in ["bin", "lib/node_modules"] {
+            let d = n.join(sub);
+            if d.is_dir() {
+                ros.push(d);
+            }
         }
     }
+    for d in [home(".cache/ms-playwright"), home(".cache/personal-os/toolchain"), home(".local/bin"), home(".local/share/uv"), home(".cache/uv")] {
+        ros.push(d);
+    }
     if kokoro.is_dir() {
-        a.extend(["--ro-bind".into(), p(kokoro), p(kokoro)]);
+        ros.push(kokoro.to_path_buf());
+    }
+    for ro in ros {
+        if !ro.is_dir() {
+            continue;
+        }
+        // A bind that contains a protected path would hand the run the database or a secret.
+        if let Some(bad) = protect.iter().find(|p| p.starts_with(&ro)) {
+            return Err(format!("refusing a sandbox bind of {}: it contains {}; fix node or kokoro_dir", ro.display(), bad.display()));
+        }
+        a.extend(["--ro-bind".into(), p(&ro), p(&ro)]);
     }
     a.extend([
         "--unshare-net".into(),
@@ -444,7 +463,7 @@ mod tests {
             std::env::set_var("POS_BWRAP", dir.join("bwrap"));
             std::env::set_var("POS_SOCAT", dir.join("socat"));
         }
-        let a = argv(&ws, &dir.join("s.sock"), "/opt/oc/bin/opencode", Path::new(""), "opencode-go/hy4", "posd-studio", "{}").unwrap();
+        let a = argv(&ws, &dir.join("s.sock"), "/opt/oc/bin/opencode", Path::new(""), &[], "opencode-go/hy4", "posd-studio", "{}").unwrap();
         let joined = a.join(" ");
         for flag in ["--unshare-net", "--unshare-pid", "--dev /dev", "--clearenv", "--die-with-parent"] {
             assert!(joined.contains(flag), "missing {flag}");
@@ -458,12 +477,15 @@ mod tests {
         assert!(joined.contains("--setenv OPENCODE_CONFIG_CONTENT"));
         assert!(joined.contains("exec ") && joined.contains("run --standalone --format json --agent posd-studio --model opencode-go/hy4"));
         assert!(joined.contains("UNIX-CONNECT:/run/pos-proxy.sock"));
+        // A bind that would contain a protected path is refused (v5 security fix).
+        let e = argv(&ws, &dir.join("s.sock"), "/opt/oc/bin/opencode", Path::new(""), &[dir.join("home/.local/bin/secret")], "m", "posd-studio", "{}").unwrap_err();
+        assert!(e.contains("refusing a sandbox bind"), "{e}");
         // Fail closed when bwrap or socat is missing (env points the check at this test's files).
         std::fs::remove_file(dir.join("socat")).unwrap();
-        assert!(argv(&ws, &dir.join("s.sock"), "/opt/oc/bin/opencode", Path::new(""), "m", "posd-studio", "{}").is_err());
+        assert!(argv(&ws, &dir.join("s.sock"), "/opt/oc/bin/opencode", Path::new(""), &[], "m", "posd-studio", "{}").is_err());
         // ... and when the opencode binary is not an absolute path.
         std::fs::write(dir.join("socat"), "#!/bin/sh").unwrap();
-        assert!(argv(&ws, &dir.join("s.sock"), "opencode", Path::new(""), "m", "posd-studio", "{}").is_err());
+        assert!(argv(&ws, &dir.join("s.sock"), "opencode", Path::new(""), &[], "m", "posd-studio", "{}").is_err());
         unsafe {
             std::env::remove_var("HOME");
             std::env::remove_var("POS_BWRAP");
