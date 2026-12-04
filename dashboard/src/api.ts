@@ -36,12 +36,16 @@ export interface Job {
   effort: string | null
   /** JSON list of { name, kind, mime, size, file } */
   attachments: string | null
+  /** v5: the issue and agent of an agent_run. */
+  issue_id?: number | null
+  agent_id?: number | null
+  failure_reason?: string | null
   steps?: { tool: string; detail: string }[]
   deliverables?: Deliverable[]
 }
 
 /** A file a studio job made (`/deliverables/<id>`): images and video show inline, the rest download. */
-export interface Deliverable { id: number; job_id: number; name: string; mime: string; size: number }
+export interface Deliverable { id: number; job_id: number; name: string; mime: string; size: number; created_at?: number }
 
 export interface Status {
   now: number
@@ -102,6 +106,55 @@ export interface LogEvent {
   job_id: number | null
   kind: string
   message: string
+}
+
+// v5: issues, agents and their runs.
+export interface Issue {
+  id: number
+  key: string
+  title: string
+  description: string
+  status: 'todo' | 'in_progress' | 'in_review' | 'blocked' | 'done' | 'cancelled'
+  priority: 'none' | 'urgent' | 'high' | 'medium' | 'low'
+  assignee_agent: number | null
+  private: number
+  thread_id: number | null
+  created_at: number
+  updated_at: number
+  run_state: 'none' | 'queued' | 'running'
+  last_run_id: number | null
+}
+
+export interface Agent {
+  id: number
+  slug: string
+  name: string
+  emoji: string
+  instructions: string
+  model: string | null
+  effort: string | null
+  skills: string
+  profile: 'none' | 'workspace'
+  private_context: number
+  builtin: number
+  available?: boolean
+  reason?: string
+}
+
+export interface Comment {
+  id: number
+  issue_id: number
+  body: string
+  attachments: string
+  created_at: number
+}
+
+export interface IssueDetail {
+  issue: Issue
+  comments: Comment[]
+  runs: Job[]
+  deliverables: Deliverable[]
+  events: (LogEvent & { issue_id?: number })[]
 }
 
 export interface Tool {

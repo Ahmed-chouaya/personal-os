@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowUp, Calendar, GitBranch, Inbox, LayoutGrid, Lightbulb, Mail, MessageSquare, NotebookText, Play, Plus, Send, Settings, Timer } from 'lucide-react'
+import { ArrowUp, Calendar, CircleHelp, GitBranch, Inbox, LayoutGrid, Lightbulb, ListTodo, Mail, MessageSquare, NotebookText, Play, Plus, Send, Settings, Timer, Users } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
@@ -7,13 +7,19 @@ import { api, clock, type LogEvent, type Status } from './api'
 import { Dot, Kbd, useFetch } from './ui'
 
 export const PAGES = [
-  { id: 'overview', label: 'Overview', icon: LayoutGrid, key: 'v' },
-  { id: 'home', label: 'Needs you', icon: Inbox, key: 'h' },
+  { id: 'work', label: 'Work', icon: ListTodo, key: 'w' },
+  { id: 'team', label: 'Team', icon: Users, key: 't' },
   { id: 'chat', label: 'Chat', icon: MessageSquare, key: 'c' },
-  { id: 'inbox', label: 'Inbox', icon: NotebookText, key: 'i' },
-  { id: 'jobs', label: 'Jobs', icon: Play, key: 'j' },
-  { id: 'timeline', label: 'Timeline', icon: Timer, key: 't' },
-  { id: 'opportunities', label: 'Opportunities', icon: Lightbulb, key: 'o' },
+] as const
+
+/** The old pages, kept under Help › System (v5 §3). */
+export const SYSTEM = [
+  { id: 'overview', label: 'Overview', icon: LayoutGrid },
+  { id: 'home', label: 'Needs you', icon: Inbox },
+  { id: 'inbox', label: 'Research inbox', icon: NotebookText },
+  { id: 'jobs', label: 'Jobs', icon: Play },
+  { id: 'timeline', label: 'Timeline', icon: Timer },
+  { id: 'opportunities', label: 'Opportunities', icon: Lightbulb },
 ] as const
 
 export function Rail({ page, needs }: { page: string; needs: number }) {
@@ -32,8 +38,8 @@ export function Rail({ page, needs }: { page: string; needs: number }) {
   return (
     <nav aria-label="Main" className="flex w-[60px] shrink-0 flex-col items-center gap-1.5 border-r py-3.5">
       <div className="mb-3 grid size-8 place-items-center rounded-lg bg-primary text-sm font-bold text-primary-foreground">P</div>
-      {PAGES.map(p => item(p.id, p.id === 'home' && needs ? `${p.label} (${needs})` : p.label, p.icon, p.id === 'home' && needs > 0))}
-      <div className="mt-2">{item('settings', 'Settings', Settings)}</div>
+      {PAGES.map(p => item(p.id, p.id === 'work' && needs ? `${p.label} (${needs})` : p.label, p.icon, p.id === 'work' && needs > 0))}
+      <div className="mt-2 flex flex-col items-center gap-1.5">{item('help', 'Help and system', CircleHelp)}{item('settings', 'Settings', Settings)}</div>
       <div className="mt-auto grid size-8 place-items-center rounded-full bg-muted text-xs font-semibold">A</div>
     </nav>
   )

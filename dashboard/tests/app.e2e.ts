@@ -266,6 +266,49 @@ describe('Personal OS dashboard', { serial: true }, () => {
     expect(retried.model).toBe('testprov/plain')
   })
 
+  test('an issue assigned to an agent runs and its files land on the issue', async ({ app, screen }) => {
+    // Earlier tests leave the background model on the fake OpenCode provider; agents with no model use it.
+    await call(app.baseUrl, '/settings', 'PUT', { model: 'sonnet' })
+    const agents = await call(app.baseUrl, '/agents')
+    const studio = agents.find((a: { slug: string }) => a.slug === 'studio')
+    const r = await call(app.baseUrl, '/issues', 'POST', { title: 'Make a test image', description: 'Write outputs/test.png.', assignee: studio.id })
+    const d = await until(async () => {
+      const d = await call(app.baseUrl, `/issues/${r.id}`)
+      return d.runs?.some((j: { state: string }) => j.state === 'succeeded') && d.deliverables?.length === 1 && d
+    }, 'the issue run to finish')
+    expect(d.issue.status).toBe('in_review')
+    expect(d.deliverables.map((x: { name: string }) => x.name)).toEqual(['test.png'])
+    // A comment is picked up by the next run; the issue page shows the activity.
+    await call(app.baseUrl, `/issues/${r.id}/comments`, 'POST', { body: 'Use the brand colours next time.' })
+    await call(app.baseUrl, `/issues/${r.id}/run`, 'POST')
+    await until(async () => (await call(app.baseUrl, `/issues/${r.id}`)).runs.filter((j: { state: string }) => j.state === 'succeeded').length === 2, 'the commented run')
+    await app.open(`/#/work/${r.id}`)
+    await expect(screen.getByText('Make a test image')).toBeVisible()
+    await expect(screen.getByText('Use the brand colours next time.')).toBeVisible()
+    await expect(screen.getByRole('link', { name: 'test.png' }).first()).toBeVisible()
+  })
+
+  test('a failed agent run blocks the issue and offers Try again; a chat card creates an issue', async ({ app, screen }) => {
+    await call(app.baseUrl, '/settings', 'PUT', { model: 'sonnet' })
+    const agents = await call(app.baseUrl, '/agents')
+    const studio = agents.find((a: { slug: string }) => a.slug === 'studio')
+    const r = await call(app.baseUrl, '/issues', 'POST', { title: 'Break the build', description: 'FAIL_ISSUE please', assignee: studio.id })
+    const d = await until(async () => {
+      const d = await call(app.baseUrl, `/issues/${r.id}`)
+      return d.issue.status === 'blocked' && d
+    }, 'the issue to block')
+    expect(d.runs.at(-1).error).toContain('the build broke')
+    // The chat can open an issue: the fake proposes a create_issue card, accepting it runs.
+    const t = await call(app.baseUrl, '/threads', 'POST', {})
+    await call(app.baseUrl, `/threads/${t.id}/messages`, 'POST', { text: 'CREATE_ISSUE for Forge' })
+    const p = await until(async () => (await call(app.baseUrl, '/proposals?state=pending')).find((x: { kind: string }) => x.kind === 'create_issue'), 'the create_issue card')
+    await call(app.baseUrl, `/proposals/${p.id}/accept`, 'POST')
+    const issue = await until(async () => (await call(app.baseUrl, '/issues?assignee=' + studio.id)).find((x: { title: string }) => x.title === 'Promo for Forge'), 'the issue from chat')
+    await until(async () => (await call(app.baseUrl, `/issues/${issue.id}`)).runs.some((j: { state: string }) => j.state === 'succeeded'), 'the chat issue run')
+    await app.open('/#/help')
+    await expect(screen.getByText('The old pages (Overview, Needs you, Jobs, Timeline, Opportunities, the research inbox) are still here, under System above.')).toBeVisible()
+  })
+
   test('the command palette searches, and Tab switches to asking the chat', async ({ app, screen, browser }) => {
     await app.open('/#/home')
     await browser.keyboard.press('Control+k')

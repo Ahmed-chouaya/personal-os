@@ -5,7 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { api, ago, type Action, type Job, type Proposal, type Status } from './api'
 import { rankNeeds, shortcutAllowed, type Need } from './logic'
 import { itemKeys } from './keys'
-import { Assistant, PAGES, Rail } from './shell'
+import { Assistant, Column, GroupLabel, Header, ListItem, PAGES, Rail, SYSTEM } from './shell'
 import { Kbd, Online, useFetch } from './ui'
 import Overview from './pages/Overview'
 import Home from './pages/Home'
@@ -15,9 +15,22 @@ import Jobs from './pages/Jobs'
 import Timeline from './pages/Timeline'
 import Opportunities from './pages/Opportunities'
 import Settings from './pages/Settings'
+import Work from './pages/Work'
+import Team from './pages/Team'
 
 export type Nav = (path: string) => void
-export interface PageProps { tick: number; nav: Nav; param: string | null; status: Status | null; needs: Need[]; needsReady: boolean; assistant: React.ReactNode }
+export type RunStep = { id?: string; tool?: string; detail?: string; state?: string }
+export interface PageProps {
+  tick: number
+  nav: Nav
+  param: string | null
+  status: Status | null
+  needs: Need[]
+  needsReady: boolean
+  assistant: React.ReactNode
+  /** Live run steps per job, from the WebSocket (v5 §3). */
+  runSteps: Record<number, RunStep[]>
+}
 
 function useHash() {
   const read = () => location.hash.replace(/^#\/?/, '') || 'overview'
@@ -29,6 +42,7 @@ function useHash() {
 /** Bumps `tick` on every daemon change; tracks whether the daemon is reachable and since when it was lost. */
 function useLive() {
   const [tick, setTick] = useState(0)
+  const [runSteps, setRunSteps] = useState<Record<number, RunStep[]>>({})
   const [online, setOnline] = useState(true)
   const [lostAt, setLostAt] = useState<number | null>(null)
   useEffect(() => {
@@ -36,17 +50,35 @@ function useLive() {
     const connect = () => {
       ws = new WebSocket(`ws://${location.host}/api/ws`)
       ws.onopen = () => { setOnline(true); setLostAt(null); setTick(t => t + 1) }
-      ws.onmessage = () => setTick(t => t + 1)
+      ws.onmessage = ev => {
+        // v5 §3: a run's steps stream in as {"type":"run","job_id","steps"}; merge by step id.
+        try {
+          const m = JSON.parse(String(ev.data))
+          if (m?.type === 'run' && typeof m.job_id === 'number' && Array.isArray(m.steps)) {
+            setRunSteps(prev => {
+              const cur = prev[m.job_id] ?? []
+              const merged = [...cur]
+              for (const s of m.steps as RunStep[]) {
+                const i = s.id != null ? merged.findIndex(x => x.id === s.id) : -1
+                if (i >= 0) merged[i] = { ...merged[i], ...s }
+                else merged.push(s)
+              }
+              return { ...prev, [m.job_id]: merged.slice(-60) }
+            })
+          }
+        } catch { /* not JSON: still a change */ }
+        setTick(t => t + 1)
+      }
       ws.onclose = () => { setOnline(false); setLostAt(l => l ?? Date.now()); if (!stopped) timer = window.setTimeout(connect, 2000) }
     }
     connect()
     return () => { stopped = true; clearTimeout(timer); ws?.close() }
   }, [])
-  return { tick, online, lostAt }
+  return { tick, online, lostAt, runSteps }
 }
 
 export default function App() {
-  const { tick, online, lostAt } = useLive()
+  const { tick, online, lostAt, runSteps } = useLive()
   const hash = useHash()
   const [page, param = null] = hash.split('/') as [string, string?]
   const nav = useCallback<Nav>(p => { location.hash = '/' + p }, [])
@@ -75,7 +107,7 @@ export default function App() {
       const k = e.key.toLowerCase()
       if (g.current && Date.now() - g.current < 1000) {
         g.current = 0
-        const target = PAGES.find(p => p.key === k)?.id ?? (k === 's' ? 'settings' : null)
+        const target = PAGES.find(p => p.key === k)?.id ?? (k === 'i' || k === 'h' ? 'work' : k === 's' ? 'settings' : k === 'v' ? 'overview' : k === 'j' ? 'jobs' : k === 'o' ? 'opportunities' : null)
         if (target) { e.preventDefault(); nav(target) }
         return // after G, a second key is never a single-key shortcut
       }
@@ -102,7 +134,7 @@ export default function App() {
   useEffect(() => { if (!mainRef.current?.contains(document.activeElement)) mainRef.current?.focus({ preventScroll: true }) }, [page])
   useEffect(() => { document.title = needs.length ? `(${needs.length}) Personal OS` : 'Personal OS' }, [needs.length])
   const assistant = <Assistant tick={tick} status={status.data} needs={counts} nav={nav} />
-  const props: PageProps = { tick, nav, param, status: status.data, needs, needsReady, assistant }
+  const props: PageProps = { tick, nav, param, status: status.data, needs, needsReady, assistant, runSteps }
 
   return (
     <Online.Provider value={online}>
@@ -116,6 +148,9 @@ export default function App() {
             </div>
           )}
           <div className="flex min-h-0 flex-1">
+            {page === 'work' && <Work {...props} />}
+            {page === 'team' && <Team {...props} />}
+            {page === 'help' && <Help nav={nav} />}
             {page === 'overview' && <Overview {...props} />}
             {page === 'home' && <Home {...props} />}
             {page === 'inbox' && <Inbox {...props} />}
@@ -139,7 +174,38 @@ export default function App() {
   )
 }
 
-const SHORTCUTS: [string, string][] = [['Ctrl K', 'Search and commands; Tab switches to asking the chat'], ['Ctrl J', 'Ask your chief of staff (anywhere)'], ['G then V H C I J T O S', 'Go to a page'], ['J K or ↑ ↓', 'Move through a list'], ['Esc', 'Close or go back'], ['A', 'Accept the selected item, or open its schedule form'], ['E', 'Edit before accepting'], ['R', 'Reject, with an optional reason'], ['U  N', 'Mark a result useful or not useful'], ['?', 'This sheet']]
+const SHORTCUTS: [string, string][] = [['Ctrl K', 'Search and commands; Tab switches to asking the chat'], ['Ctrl J', 'Ask your chief of staff (anywhere)'], ['G then W T C I S', 'Go to Work, Team, Chat, Inbox (Work) or Settings'], ['J K or ↑ ↓', 'Move through a list'], ['Esc', 'Close or go back'], ['A', 'Accept the selected item, or open its schedule form'], ['E', 'Edit before accepting'], ['R', 'Reject, with an optional reason'], ['U  N', 'Mark a result useful or not useful'], ['?', 'This sheet']]
+
+/** Help: the old pages live under System (v5 §3). */
+function Help({ nav }: { nav: Nav }) {
+  const items: [string, string, string][] = [
+    ['overview', 'Overview', 'What the system is doing right now'],
+    ['home', 'Needs you', 'Proposals, failures and results to score'],
+    ['inbox', 'Research inbox', 'Research results waiting for a score'],
+    ['jobs', 'Jobs', 'The queue and the history'],
+    ['timeline', 'Timeline', 'Everything that happened'],
+    ['opportunities', 'Opportunities', 'Ideas being validated'],
+    ['settings', 'Settings', 'Limits, schedules, accounts, goals and memory'],
+  ]
+  return (
+    <>
+      <Column title="Help" width="w-[300px]">
+        <GroupLabel>System</GroupLabel>
+        {items.map(([id, label, sub]) => <ListItem key={id} title={label} sub={sub} onClick={() => nav(id)} />)}
+      </Column>
+      <section className="flex min-w-0 flex-1 flex-col">
+        <Header crumb="Help" title="Help and system" />
+        <div className="mx-auto flex max-w-2xl flex-col gap-4 px-6 py-6 text-sm leading-6">
+          <p><strong>Work</strong> is where issues live: ask the chat for something, accept its “Create it” card, and the agent assigned to it runs. Comments and files on an issue reach the next run.</p>
+          <p><strong>Team</strong> lists the agents. Built-in agents (Chief of staff, Studio) cannot be deleted; everything else you can create, edit and remove.</p>
+          <p><strong>Chat</strong> talks to your chief of staff. It has no tools; it proposes issues, research, posts and studio work, and each one runs only when you click it.</p>
+          <p>The old pages (Overview, Needs you, Jobs, Timeline, Opportunities, the research inbox) are still here, under System above.</p>
+          <p className="text-muted-foreground">Keyboard: G then W, T or C for the main pages; Ctrl K for search and commands; Ctrl J to ask.</p>
+        </div>
+      </section>
+    </>
+  )
+}
 
 /** Ctrl+K: search pages, jobs, chats and commands. Tab switches the same box to asking the chat. */
 function Palette({ open, startInAsk, onOpenChange, tick, nav }: { open: boolean; startInAsk: boolean; onOpenChange: (o: boolean) => void; tick: number; nav: Nav }) {
@@ -166,7 +232,7 @@ function Palette({ open, startInAsk, onOpenChange, tick, nav }: { open: boolean;
               <CommandItem onSelect={() => go('settings/schedules')}><Timer />Change schedules</CommandItem>
             </CommandGroup>
             <CommandGroup heading="Pages">
-              {[...PAGES, { id: 'settings', label: 'Settings', icon: Cog }].map(p => <CommandItem key={p.id} onSelect={() => go(p.id)}><p.icon />Go to {p.label}</CommandItem>)}
+              {[...PAGES, ...SYSTEM.map(s => ({ ...s, key: '' })), { id: 'settings', label: 'Settings', icon: Cog }].map(p => <CommandItem key={p.id} onSelect={() => go(p.id)}><p.icon />Go to {p.label}</CommandItem>)}
             </CommandGroup>
             {(threads.data?.length ?? 0) > 0 && <CommandGroup heading="Chats">{threads.data!.slice(0, 30).map(t => <CommandItem key={t.id} value={`chat ${t.title} ${t.id}`} onSelect={() => go(`chat/${t.id}`)}><Bot />{t.title}</CommandItem>)}</CommandGroup>}
             {(jobs.data?.length ?? 0) > 0 && <CommandGroup heading="Jobs and results">{jobs.data!.filter(j => !j.thread_id).slice(0, 60).map(j => (

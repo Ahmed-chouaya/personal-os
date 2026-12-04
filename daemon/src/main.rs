@@ -220,6 +220,9 @@ async fn worker(app: Arc<App>) {
                     }
                     "creative" => Some(chat::creative_prompt(&job.prompt)),
                     "studio" => Some("Read BRIEF.md in your working folder and make what it describes.".to_string()),
+                    // v5: the real brief is built at run time from the issue, comments and agent; the
+                    // picker only needs a placeholder to update sent_prompt with.
+                    "agent_run" => Some(job.prompt.clone()),
                     _ => sched::build_prompt(&c, &job, &app.goals(), &app.file("memory"), &app.projects_root(&c), now),
                 };
                 let Some(prompt) = built else {
@@ -353,6 +356,7 @@ async fn worker(app: Arc<App>) {
             // An agent run gets the whole brief on stdin (spec §2.3); a studio run reads BRIEF.md.
             if job.kind == "agent_run" {
                 prompt = brief.clone();
+                let _ = c.execute("UPDATE jobs SET sent_prompt=?1 WHERE id=?2", params![prompt, job.id]);
             }
             match studio::prepare(&app.data, &c, &job, &brief, &skills, oc) {
                 Ok(s) => Some(s),
@@ -564,9 +568,10 @@ fn after_success(app: &App, c: &rusqlite::Connection, job: &db::Job, output: &st
 /// Why a finished run failed. Claude Code can report `is_error` with subtype "success" (an expired login, for example):
 /// then its result text is the real reason, not the subtype (work review finding 7).
 pub fn error_text(r: &runner::RunResult) -> String {
+    // The CLI's own message (the result) explains failures best; the subtype is the fallback.
     match r.output.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
-        Some(o) if r.subtype == "success" || r.subtype.is_empty() => o.chars().take(400).collect(),
-        _ => format!("agent error: {}", r.subtype),
+        Some(o) => o.chars().take(400).collect(),
+        None => format!("agent error: {}", if r.subtype.is_empty() { "unknown" } else { &r.subtype }),
     }
 }
 
