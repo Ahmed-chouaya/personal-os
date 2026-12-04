@@ -1,0 +1,8 @@
+#!/bin/sh
+case "$1 $2" in
+  "connections list") echo '{"linkedin":[{"id":"l1","status":"ACTIVE"}]}' ;;
+  "tools list") echo '[{"slug":"LINKEDIN_GET_MY_INFO","name":"Get my info","description":"Your profile","tags":["readOnlyHint"]},{"slug":"LINKEDIN_DELETE_POST","name":"Delete post","description":"Delete","tags":["destructiveHint"]}]' ;;
+  "execute LINKEDIN_GET_MY_INFO") echo '{"successful":true,"data":{"sub":"me"}}' ;;
+  "execute LINKEDIN_CREATE_LINKED_IN_POST") echo '{"successful":true,"data":{"id":"urn:li:share:1"}}' ;;
+  *) echo '{"successful":false,"error":"No active connection found"}' ;;
+esac

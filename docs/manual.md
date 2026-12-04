@@ -1,0 +1,126 @@
+# Personal OS manual
+
+Personal OS is a background program (the daemon `posd`) on the author's PC. It works toward the goals in `goals.md` and shows everything in this dashboard at http://127.0.0.1:7878. Closing the dashboard never stops it, and it starts again after a reboot.
+
+## Pages
+
+The left rail switches pages. Most pages have a list column, a main view, and sometimes a details panel on the right.
+
+- **Overview** (start page): a map of the system. Sources (Gmail, Calendar, Notion, GitHub, plus any other app you connected) feed the departments, and the departments feed Needs you, Posts, Memory and Opportunities. Each card shows its state, and a line moves toward Needs you when something waits. Drag to move the map, scroll to zoom. Click a card to open it: a department opens its latest job, an account opens Accounts. Every tile in the assistant panel is clickable too. The **assistant panel** on the right (on windows wider than 1280 px) shows four tiles (Needs you, This week's usage, Today, Connected) and an ask box. **Ctrl+J** focuses the box, and Enter starts a new chat with it.
+- **Needs you** (home): one ranked list of what is waiting for the author.
+  - The groups are "Waiting for your decision" (chat proposals), "Something went wrong" (failed jobs, posts that may or may not have gone out) and "Ready to read" (finished results).
+  - Each row shows what you decide on: the exact question, memory line or post text.
+  - The top item opens by default, and selecting another opens it with exactly what would happen. Single-key actions (A, E, R, U, N) work only after you pick an item with J/K or a click. When nothing waits, the page says "Nothing needs you." (while loading it shows placeholders, never a false "all clear"). Filters: All, Decide, Problems (only when something went wrong), Read. After you accept, reject or score, a short confirmation appears in the corner and the next item opens.
+- **Inbox:** three views. To review opens the first result by default.
+  - **To review:** results in a reading view, plus one question: was this useful? Answering shapes later work, and a research topic pauses after three "not useful" in a row. Drafts have "Schedule this" and "Copy text".
+  - **Posts:** every scheduled post. Click one to see its full text, time and platform, and cancel it there. States:
+    - `Scheduled`: waiting for its time;
+    - `Posted`;
+    - `Not sent`: safe to schedule again;
+    - `Check the platform`: may have posted, so check before retrying;
+    - `Missed its time`: the PC was asleep;
+    - `Cancelled`.
+  - **History:** results already scored.
+- **Chat:** ask for anything. The reply streams in word by word while the job runs, and **Stop** cancels the job on the daemon, so it stops using your subscription. A failed reply shows what went wrong in plain words, with **Try again**. Suggestions on an empty chat give a start.
+  - **The composer:** the paperclip attaches up to 4 files: images (PNG, JPEG, GIF, WebP, up to 5 MB), PDFs (up to 10 MB), text and code files (up to 200 KB) or videos (MP4, WebM, MOV, up to 200 MB). You can also drop files on the box or paste them. The daemon checks each file's real type and refuses anything else, with the reason on the file's chip. A video can't be sent to a model directly, so the daemon extracts three stills from it for the chat and keeps the file itself for the studio. Attachments go only to the chat's own model call, never to web research.
+  - **Model and reasoning** (one picker, like T3 Code's): the daemon discovers your models itself. Claude models come from Claude Code's own list, with each model's reasoning levels. OpenCode models (OpenCode, OpenCode Go, Ollama and any other provider you set up in OpenCode) come from OpenCode's model list, with their variants. The picker has groups on the left (Favorites, Claude, OpenCode), a search box, stars to keep favorites, Ctrl+1 to Ctrl+4 for the first four, Show more, and the selected model's reasoning levels on the right. Picking the checked level again returns to the default. Refresh asks both again (the list is otherwise cached for 10 minutes). An OpenCode chat runs with an agent that can use no tools, and its reply shows OpenCode's own errors, for example a free usage limit, with the time it resets (`Try again after Fri 04 Dec 01:00`). Free OpenCode models have a small quota per model; when one runs out, pick another model (an OpenCode Go model keeps going) or wait for the reset. The model and reasoning apply to the next message. A new chat starts from the model in Settings; an existing chat continues with what its last reply used. Opus, Extra high and Max use more of your weekly limit, and the composer says so. Each reply that used a non-default choice shows it underneath. The assistant answers from goals, memory and the latest brief, and has no web or account access of its own. To act, it proposes steps as cards: send a question to a web researcher, read an account, schedule a post, save to memory, make an image, or make a video in the studio.
+  - Each card shows exactly what would happen, with **Send / Save / Read / Make image / Make it**, **Edit** (the daemon re-checks the edit) and **Not this one** (with an optional reason the chat learns from).
+  - Research, account reads and images appear in the thread as collapsible steps. Reply to continue.
+  - The panel on the right lists what the chat can see, propose and never do.
+- **Jobs:**
+  - **Queue:** Running, Needs attention, Queued.
+  - **History:** finished jobs by day.
+  - **Departments:** filter the open view. Counts match the view. A department with nothing in the queue offers its finished jobs.
+  - **Change schedules** (below the departments) opens Settings, Schedules.
+  - **Job details:** selecting a job shows why it stopped, its steps (searches, pages read, files read), its output and the prompt sent. **Run again** works for failed or cancelled jobs, but not for chat turns or account reads. A failed research step from chat comes back as a new card, so the outbound text gets a fresh click. **Dismiss** removes a failed job from Needs you.
+  - **New task:** a web-only task that sees only what you write and your public profile.
+  - **Engine:** the model in Settings decides it. A Claude model runs Claude Code; an OpenCode `provider/model` runs OpenCode with a fixed tool set per kind: research and tasks may only search and fetch the web, engineering reviews may only read the repo they review, and the remaining kinds have no tools at all. Studio runs on either engine.
+- **Timeline:** everything that happened, by day.
+  - Filters: Outcomes (finished, failed, approved, posted), Done on its own, Done by you, Problems, Every step (adds queued and started).
+  - A search box.
+- **Opportunities:** grouped as Testing now, New and Decided. Each one has a status (New, Testing, Worth it, Dropped) and notes. Open ones feed the weekly review.
+- **Settings:**
+  - **General:** limits (pause threshold, daily runs, inbox cap), brief hour, late-post window, model for background jobs, projects folder, and single-key shortcuts on or off.
+  - **Schedules:** how often each department works, a **Run now** button for each, and research topics with Unpause.
+  - **Accounts and permissions:** connect any app through Composio and choose which read-only actions the chat may use.
+  - **Goals and memory:** edit goals.md and memory.md.
+
+## Keyboard
+
+- **Ctrl+J:** ask your chief of staff from anywhere: the assistant panel's box when it's on screen, otherwise the palette in Ask mode.
+- **Ctrl+K:** search pages, jobs, results, chats and commands. **Tab** switches the same box to asking the chat, and Enter sends.
+- **G then a letter:** go to a page.
+  - **V:** Overview
+  - **H:** Needs you
+  - **I:** Inbox
+  - **C:** Chat
+  - **J:** Jobs
+  - **T:** Timeline
+  - **O:** Opportunities
+  - **S:** Settings
+- **J / K** or **↑ / ↓:** move through a list. **Enter** opens. **Esc** closes or goes back.
+- **On the selected item:**
+  - **A:** accept. For a post, it opens the schedule form; nothing is published until you confirm there.
+  - **E:** edit.
+  - **R:** reject.
+  - **U / N:** useful / not useful.
+- **?** shows every shortcut.
+- Shortcuts never fire while typing. They can be turned off in Settings, General.
+
+## How to
+
+- **Connect an account:** Settings → Accounts and permissions → Connect, or type any app name and press Connect. Finish the sign-in in the new tab, then press "Check again".
+- **Let the chat read an account:** press "Refresh actions", then switch the read-only actions you want to "Ask me each time". Each read still needs your click in the chat.
+- **Post to LinkedIn, X or Reddit:**
+  1. Open a draft in the Inbox, or a post card in Chat.
+  2. Open the schedule form, check the text and time, then press "Schedule post".
+  3. LinkedIn posts can carry an image made in Chat.
+
+  A post is never retried automatically.
+- **Make an image:** ask the chat, for example "make an image for this post", and press "Make image" on the card. The image appears in the thread with a download link.
+- **Make a video (the studio):** ask the chat, for example "make a 30-second promo for Forge from these screenshots", and attach any files it should use — screenshots, PDFs, or video footage the agent should cut, composite or reuse (it works with a video through ffmpeg). The card shows the full brief: edit it if needed, then press **Make it**. The job runs on the model picked in your message (or the Settings model when you picked none).
+  - An agent renders it on this PC with your enabled skills, the motion kit (GSAP, React Bits, three.js) and your kokoro voice. It can take up to 90 minutes by default (change it with `studio_timeout`); the thread shows its steps while it works. Any tool-capable model can run it, Claude or OpenCode; models that cannot call tools are refused up front, and studio on OpenCode supports the OpenCode providers.
+  - The files appear in the thread: videos play, images display, and anything else downloads. An image has **Attach to post** (LinkedIn). Posting video isn't supported yet, so download the video to post it.
+  - It runs in a sandbox: it sees only its own folder, your skills, the toolchain and kokoro. It can't read your home folder, the data folder, other apps' temporary files, or reach the dashboard, and it can only talk to the model and download fonts and sound effects. Claude models use Claude Code's own sandbox; OpenCode models use a sandbox the daemon builds (bubblewrap plus a filtering proxy that allows only those hosts, with every denial recorded in the job's events).
+  - A run that fails or is interrupted shows **Try again**, which starts over with the same brief, model and files. If a run hits the time limit, the files it had already finished are kept as a partial result and the message suggests a longer limit or a stronger model. Narration needs `kokoro_dir` set in Settings.
+- **Stop a job type:** Settings → Schedules, set it to 0.
+- **Run a job now:** Settings → Schedules → Run now, or Ctrl+K → "Run the daily brief now".
+- **Run background work even with low usage:** lower the pause threshold in Settings, General.
+- **Change the model for background jobs:** Settings, General, Model for background jobs. Pick any discovered Claude or OpenCode model. An OpenCode id looks like `provider/model`. Studio jobs use the model picked in the chat message that asked for them.
+- **Run jobs on OpenCode:** pick an OpenCode model in Settings. Each job kind gets a fixed tool set in Rust: web jobs may only search and fetch, engineering reviews may only read the repo, and every other kind has no tools. Studio runs on any tool-capable model, inside the daemon's own sandbox (see Make a video).
+- **Add a research topic:** add a `- topic` line under `## Research topics` in goals.md.
+
+## Settings
+
+- `weekly_threshold`: pause background work when weekly Claude usage left is below this % (only when jobs run on a Claude model).
+- `daily_auto_budget`: maximum background runs per day.
+- `inbox_cap`: pause background work when this many results from the last 2 days wait for a score. Older unscored results stay in the Inbox but no longer pause anything.
+- `brief_hour`: the hour of the daily brief (local time).
+- `projects_root`: the folder with your git repos (empty means ~/Projects).
+- `post_late_hours`: publish a post late after sleep, up to this many hours.
+- `model`: the model for background jobs: a Claude model, or an OpenCode `provider/model`. Chat picks its own model each message.
+- `kokoro_dir`: the folder of your local kokoro-tts project, used for studio narration. Empty means no narration.
+- `studio_timeout`: how long a studio run may take, in minutes (15 to 240, default 90). A run that hits the limit keeps whatever it had already put in `outputs/` as a partial result.
+- `every.brief`: daily brief, 1 = on, 0 = off.
+- `every.<kind>`: run that kind every N days, 0 = off. The kinds are `weekly_review`, `eng_review`, `drafts`, `github_profile`, `career`, `ideas` and `research` (research applies per topic).
+
+## Departments
+
+| Department | Job |
+|---|---|
+| Executive | Daily brief; weekly review |
+| Engineering | Reads your most active repo and writes its story for your brand: what it is, what shipped, three post angles and the one demo worth a short video |
+| Personal brand | Post drafts; GitHub profile review |
+| Career | Career review |
+| Innovation | New ideas |
+| Business and growth | Research topics |
+
+## Limits and safety
+
+- Background work pauses when usage is low, when the daily budget is used up, or when too many results wait for a score. The usage pause is the Claude subscription's, so it does not apply while jobs run on an OpenCode model. Your own tasks and chat always run.
+- When the daemon is unreachable, a red banner says so, data stays visible, and every action is turned off until it's back.
+- Agents never hold account access. The daemon calls accounts only for:
+  - fixed reads;
+  - reads you allowed (each one clicked);
+  - posts you scheduled.
+- No job gets a shell or file writes, except the studio, which runs commands inside a sandbox in its own folder: Claude Code's own sandbox for Claude models, or a daemon-built bubblewrap sandbox with a filtering proxy for OpenCode models (see Make a video).

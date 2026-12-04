@@ -1,0 +1,31 @@
+#!/bin/sh
+# Fake Claude Code: replies depend on the prompt so tests are deterministic.
+# Model discovery sends an initialize control request and keeps stdin open: answer it at once.
+IFS= read -r FIRST
+case "$FIRST" in
+  *'"subtype":"initialize"'*)
+    printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"posd-models","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)"},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","description":"For complex work","supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet 5.5","supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku 5.5","supportedEffortLevels":["low","medium","high"]}]}}}'
+    exit 0 ;;
+esac
+P="$FIRST
+$(cat)"
+say() { printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":$1,\"num_turns\":1,\"total_cost_usd\":0.01}"; }
+case "$P" in
+  *"Read BRIEF.md in your working folder"*)
+    # Studio: runs in its workspace. FAIL_STUDIO in the brief writes nothing, so the job fails.
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"node render.mjs"}}]}}'
+    if ! grep -q FAIL_STUDIO BRIEF.md; then
+      cp "$(dirname "$0")/../../tests/fixtures/tiny.png" outputs/demo.png
+      printf '\000\000\000\030ftypisom\000\000\002\000' > outputs/demo.mp4
+      ln -s /etc/hostname outputs/sneaky.png
+    fi
+    say '"Made a 20 second demo."' ;;
+  *"New message from the author"*"MAKE_A_VIDEO"*) say '"A studio job can render it.\n```proposals\n[{\"kind\":\"studio\",\"brief\":\"A 20 second square promo for Forge, narrated.\"}]\n```"' ;;
+  *"New message from the author"*"BROKEN_VIDEO"*) say '"Trying.\n```proposals\n[{\"kind\":\"studio\",\"brief\":\"FAIL_STUDIO promo\"}]\n```"' ;;
+  *"Design one social media image"*) say '"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"400\"><rect width=\"400\" height=\"400\" fill=\"#223\"/><text x=\"40\" y=\"200\" font-size=\"48\" fill=\"white\" font-family=\"sans-serif\">Ship it</text></svg>"' ;;
+  *'"type":"image"'*) M=$(echo "$*" | grep -o -- '--model=[a-z]*'); E=$(echo "$*" | grep -o -- '--effort=[a-z]*'); T=$(printf '%s' "$P" | grep -o 'revenue up 12%' | head -1); say "\"Saw the image. $M $E. Notes: $T\"" ;;
+  *"New message from the author"*"PLAN_A_POST"*) say '"Here is a post.\n```proposals\n[{\"kind\":\"post\",\"platform\":\"linkedin\",\"text\":\"Shipping the daemon today.\"}]\n```"' ;;
+  *"New message from the author"*) say '"Focus on Sponsrs today.\n```proposals\n[{\"kind\":\"research\",\"query\":\"How do indie developers grow an audience?\"},{\"kind\":\"memory\",\"text\":\"Prefers concise briefs\"}]\n```"' ;;
+  *FAIL_THIS*) printf '%s\n' '{"type":"result","subtype":"error_max_turns","is_error":true,"result":"","num_turns":30}' ;;
+  *) printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"WebSearch","input":{"query":"sponsorship marketplaces"}}]}}'; say '"## Findings\n\nMost marketplaces match on audience size only."' ;;
+esac

@@ -1,0 +1,109 @@
+{
+  "schemaVersion": "trace-1",
+  "createdAt": "2026-11-30T17:53:03.751Z",
+  "payload": {
+    "actions": [
+      {
+        "name": "tap",
+        "summary": "tap link \"Settings\"",
+        "target": {
+          "role": "link",
+          "name": "Settings"
+        }
+      },
+      {
+        "name": "tap",
+        "summary": "tap link \"Accounts and permissions\"",
+        "target": {
+          "role": "link",
+          "name": "Accounts and permissions"
+        }
+      }
+    ],
+    "executor": {
+      "name": "claude-code",
+      "version": "1"
+    },
+    "recordedFor": {
+      "testId": "tests/agent.e2e.ts::a%20newcomer%20can%20find%20where%20to%20connect%20an%20account",
+      "targetId": "web",
+      "instructionDigest": "54ccc3502755c602b42974e42afdfedb6c38cf6e5be34275246602dfcb17203c",
+      "paramsDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "callIndex": 0,
+      "agent": "default"
+    },
+    "summary": "Opened Settings, then \"Accounts and permissions\" (/#/settings/accounts). The Accounts section lists github, gmail, googlecalendar, linkedin (Connected), reddit and twitter, with Connect buttons for the others.",
+    "startPath": "/#/home",
+    "endPath": "/#/settings/accounts",
+    "endAnchors": [
+      {
+        "role": "heading",
+        "name": "Settings"
+      },
+      {
+        "role": "link",
+        "name": "General"
+      },
+      {
+        "role": "link",
+        "name": "Schedules"
+      },
+      {
+        "role": "link",
+        "name": "Accounts and permissions"
+      },
+      {
+        "role": "link",
+        "name": "Goals and memory"
+      },
+      {
+        "role": "heading",
+        "name": "Accounts"
+      },
+      {
+        "text": "Connected through your Composio login. Personal OS reads from them, and posts only what you approve."
+      },
+      {
+        "text": "github"
+      }
+    ],
+    "goneAnchors": [
+      {
+        "role": "heading",
+        "name": "Needs you"
+      },
+      {
+        "text": "Search or run a command"
+      },
+      {
+        "text": "Ctrl"
+      },
+      {
+        "text": "K"
+      },
+      {
+        "text": "jobs ran since you were last here"
+      },
+      {
+        "text": "failed"
+      },
+      {
+        "text": "need you"
+      },
+      {
+        "text": "Nothing running"
+      }
+    ],
+    "endWaitMs": 14447,
+    "keyedBy": {
+      "cacheSchema": "trace-1",
+      "policyVersion": "conservative/6",
+      "project": "66cd9688a2ae068244ea01e70f0e230f5623b7fa4cdecb65070a09ec06452262",
+      "platform": "web",
+      "engineName": "web",
+      "engineSpiVersion": 1,
+      "appIdentity": "f9f49ed79c2662c7f6e0522da33af26cd0588919fce8b674530ba7c83e5d217c",
+      "agentContextDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  }
+}

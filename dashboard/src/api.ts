@@ -1,0 +1,147 @@
+// Every API call carries X-POS: the daemon rejects requests without it (blocks other sites and agents).
+export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    method,
+    headers: { 'X-POS': '1', 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (!res.ok) throw new Error((await res.text()) || res.statusText)
+  return res.json() as Promise<T>
+}
+
+export interface Job {
+  id: number
+  source: 'user' | 'auto'
+  kind: string
+  topic: string | null
+  title: string
+  prompt: string
+  sent_prompt: string | null
+  priority: number
+  state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  created_at: number
+  started_at: number | null
+  finished_at: number | null
+  attempts: number
+  error: string | null
+  output: string | null
+  num_turns: number | null
+  cost_usd: number | null
+  score: number | null
+  score_reason: string | null
+  score_note: string | null
+  thread_id: number | null
+  dismissed_at: number | null
+  model: string | null
+  effort: string | null
+  /** JSON list of { name, kind, mime, size, file } */
+  attachments: string | null
+  steps?: { tool: string; detail: string }[]
+  deliverables?: Deliverable[]
+}
+
+/** A file a studio job made (`/deliverables/<id>`): images and video show inline, the rest download. */
+export interface Deliverable { id: number; job_id: number; name: string; mime: string; size: number }
+
+export interface Status {
+  now: number
+  gate: string | null
+  scheduler: string | null
+  usage: { utilization: number; resets_at: number; observed_at: number } | null
+  rejected_until: number
+  running: Job | null
+  queued: number
+  inbox: number
+  brief: Job | null
+  topics: { name: string; paused: boolean }[]
+  data_dir: string
+  projects_root: string
+}
+
+export interface Action {
+  id: number
+  job_id: number | null
+  platform: 'linkedin' | 'x' | 'reddit'
+  text: string
+  title: string | null
+  subreddit: string | null
+  run_at: number
+  state: string
+  result: string | null
+  error: string | null
+  executed_at: number | null
+  creative_job_id: number | null
+  deliverable_id?: number | null
+}
+
+export interface Opportunity {
+  id: number
+  job_id: number | null
+  title: string
+  status: 'new' | 'validating' | 'validated' | 'dropped'
+  notes: string
+  updated_at: number
+}
+
+export interface Proposal {
+  id: number
+  thread_id: number
+  job_id: number
+  kind: 'research' | 'read' | 'post' | 'memory' | 'creative' | 'studio'
+  payload: Record<string, unknown>
+  state: string
+  result_job_id?: number | null
+  error?: string | null
+  created_at?: number
+  thread_title?: string
+}
+
+export interface LogEvent {
+  id: number
+  ts: number
+  job_id: number | null
+  kind: string
+  message: string
+}
+
+export interface Tool {
+  slug: string
+  toolkit: string
+  name: string
+  description: string
+  read_only: boolean
+  perm: 'blocked' | 'allowed'
+}
+
+export const DEPARTMENT: Record<string, string> = {
+  brief: 'Executive', weekly_review: 'Executive', eng_review: 'Engineering', drafts: 'Personal brand',
+  github_profile: 'Personal brand', research: 'Business and growth', career: 'Career', ideas: 'Innovation',
+  task: 'Tasks you started', chat: 'Chat', creative: 'Chat', read: 'Chat', studio: 'Studio',
+}
+
+// Jobs that saw private data (email, memory, code): their links render as text, never clickable.
+export const PRIVATE_KINDS = ['brief', 'weekly_review', 'eng_review', 'drafts', 'github_profile', 'career', 'chat']
+
+export const fmt = (ts: number | null | undefined) =>
+  ts ? new Date(ts * 1000).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : ''
+
+export const clock = (ts: number) => new Date(ts * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+
+/** "12m", "3h", "2d" */
+export function ago(ts: number | null | undefined, now = Date.now() / 1000) {
+  if (!ts) return ''
+  const s = Math.max(0, now - ts)
+  if (s < 60) return 'now'
+  if (s < 3600) return `${Math.floor(s / 60)}m`
+  if (s < 86400) return `${Math.floor(s / 3600)}h`
+  return `${Math.floor(s / 86400)}d`
+}
+
+export const dayLabel = (ts: number) => {
+  const d = new Date(ts * 1000), today = new Date()
+  const y = new Date(); y.setDate(today.getDate() - 1)
+  const long = d.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })
+  if (d.toDateString() === today.toDateString()) return `Today, ${long}`
+  if (d.toDateString() === y.toDateString()) return `Yesterday, ${long}`
+  return long
+}

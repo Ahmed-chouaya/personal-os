@@ -1,0 +1,191 @@
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { Plus, Search } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
+import { toast } from 'sonner'
+import { Textarea } from '@/components/ui/textarea'
+import { api, type Tool } from '../api'
+import type { PageProps } from '../App'
+import type { Catalog } from '../model-picker'
+import { appName, Column, Header, ListItem } from '../shell'
+import { Act, Dot, Section, Segmented, useFetch, useOnline } from '../ui'
+
+const SECTIONS = [['general', 'General'], ['schedules', 'Schedules'], ['accounts', 'Accounts and permissions'], ['goals', 'Goals and memory']] as const
+
+export default function Settings({ tick, param, status }: PageProps) {
+  const sec = SECTIONS.find(([id]) => id === param)?.[0] ?? 'general'
+  return (
+    <>
+      <Column title="Settings" width="w-[260px]">
+        <nav aria-label="Settings sections">{SECTIONS.map(([id, label]) => <ListItem key={id} href={`#/settings/${id}`} selected={sec === id} title={label} />)}</nav>
+      </Column>
+      <section className="flex min-w-0 flex-1 flex-col">
+        <Header crumb="Settings" title={SECTIONS.find(([id]) => id === sec)![1]} />
+        <div className="flex-1 overflow-auto"><div className="mx-auto max-w-3xl px-6 py-6">
+          {sec === 'general' && <General tick={tick} />}
+          {sec === 'schedules' && <Schedules tick={tick} topics={status?.topics ?? []} />}
+          {sec === 'accounts' && <Accounts tick={tick} />}
+          {sec === 'goals' && <Files />}
+        </div></div>
+      </section>
+    </>
+  )
+}
+
+const H2 = ({ children, lead }: { children: ReactNode; lead: string }) => <><h2 className="mt-2 text-lg font-semibold tracking-tight">{children}</h2><p className="mb-4 text-sm text-muted-foreground">{lead}</p></>
+const Row = ({ q, hint, children }: { q: string; hint?: string; children: ReactNode }) => (
+  <div className="flex items-center gap-4 border-b py-3"><div className="min-w-0 flex-1"><div className="text-sm font-medium">{q}</div>{hint && <div className="text-[13px] text-muted-foreground">{hint}</div>}</div>{children}</div>
+)
+
+const GENERAL: [string, string, string][] = [
+  ['weekly_threshold', 'Pause background work below this much weekly usage left', 'Percent. Your own tasks and chat keep working.'],
+  ['daily_auto_budget', 'Background runs per day, at most', 'Stops the system from spending your week in one day.'],
+  ['inbox_cap', 'Stop new background work when this many results wait for you', 'So results never pile up unread.'],
+  ['brief_hour', 'Daily brief hour', 'Local time, 0 to 23.'],
+  ['post_late_hours', 'Publish a post late after sleep, up to this many hours', 'Later than that, the post is marked missed.'],
+  ['studio_timeout', 'Studio time limit, in minutes', 'A run that hits it keeps the files it had already finished (15 to 240).'],
+  ['model', 'Model for background jobs', 'Claude or OpenCode. Chat picks its own model each message.'],
+  ['projects_root', 'Folder with your git repositories', 'Leave empty for ~/Projects.'],
+]
+
+function ModelSelect({ value, onChange, tick }: { value: string; onChange: (v: string) => void; tick: number }) {
+  const f = useFetch<Catalog>('/models', tick)
+  const models = f.data?.models ?? []
+  const providers = [...new Set(models.filter(m => m.engine === 'opencode').map(m => m.provider))]
+  if (!models.length) return <Input className="w-64" aria-label="Model for background jobs" value={value} onChange={e => onChange(e.target.value)} />
+  return (
+    <select className="h-9 w-64 rounded-md border bg-background px-2 text-sm text-foreground" aria-label="Model for background jobs" value={value} onChange={e => onChange(e.target.value)}>
+      {!models.some(m => m.id === value) && <option value={value}>{value || 'Pick a model'}</option>}
+      <optgroup label="Claude">{models.filter(m => m.engine === 'claude').map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</optgroup>
+      {providers.map(p => <optgroup key={p} label={p}>{models.filter(m => m.engine === 'opencode' && m.provider === p).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</optgroup>)}
+    </select>
+  )
+}
+
+function useSettings(tick: number) {
+  const f = useFetch<Record<string, string>>('/settings', tick)
+  const [edit, setEdit] = useState<Record<string, string>>({})
+  const [saved, setSaved] = useState(false)
+  const value = (k: string) => edit[k] ?? f.data?.[k] ?? ''
+  const save = () => api('/settings', 'PUT', edit).then(() => { setEdit({}); setSaved(true); f.reload() })
+  const change = (k: string, v: string) => { setEdit(e => ({ ...e, [k]: v })); setSaved(false) }
+  const state = Object.keys(edit).length > 0 ? 'Unsaved changes' : saved ? 'Saved.' : ''
+  return { f, edit, change, value, save, state }
+}
+
+function General({ tick }: { tick: number }) {
+  const s = useSettings(tick)
+  const [keysOn, setKeysOn] = useState(() => { try { return localStorage.getItem('pos.singleKeys') !== 'off' } catch { return true } })
+  return (
+    <>
+      <H2 lead="Limits that keep background work in check, and how the app behaves.">General</H2>
+      <Section f={s.f}>{() => <>
+        {GENERAL.map(([k, q, hint]) => <Row key={k} q={q} hint={hint}>
+          {k === 'model' ? <ModelSelect value={s.value(k)} onChange={v => s.change(k, v)} tick={tick} /> : <Input className={k === 'projects_root' ? 'w-64' : 'w-28'} aria-label={q} value={s.value(k)} onChange={e => s.change(k, e.target.value)} />}
+        </Row>)}
+        <Row q="Single-key shortcuts" hint="Keys like A, R and G then J. Turn off if they get in your way. Takes effect after a reload.">
+          <Switch aria-label="Single-key shortcuts" checked={keysOn} onCheckedChange={v => { setKeysOn(v); try { localStorage.setItem('pos.singleKeys', v ? 'on' : 'off') } catch { /* ignore */ } }} />
+        </Row>
+        <div className="flex items-center gap-3 pt-4"><Act variant="default" onRun={s.save}>Save changes</Act><span className="text-sm text-muted-foreground" role="status">{s.state}</span></div>
+      </>}</Section>
+    </>
+  )
+}
+
+const CADENCE: [string, string, string][] = [
+  ['brief', 'Daily brief', 'Executive. 1 is on, 0 is off.'], ['weekly_review', 'Weekly review', 'Executive'], ['eng_review', 'Engineering review of your busiest repo', 'Engineering'],
+  ['drafts', 'Post drafts', 'Personal brand, only when you committed something'], ['github_profile', 'GitHub profile review', 'Personal brand, needs GitHub connected'],
+  ['career', 'Career review', 'Career'], ['ideas', 'New ideas', 'Innovation'], ['research', 'Research, each topic', 'Business and growth'],
+]
+
+function Schedules({ tick, topics }: { tick: number; topics: { name: string; paused: boolean }[] }) {
+  const s = useSettings(tick)
+  return (
+    <>
+      <H2 lead="How often each department works, in days. 0 turns it off. A job runs when it's due, background work is allowed, and the daily budget isn't used up.">Schedules</H2>
+      <Section f={s.f}>{() => <>
+        {CADENCE.map(([k, q, hint]) => (
+          <Row key={k} q={q} hint={hint}>
+            <Input className="w-20" aria-label={`${q}, every how many days`} value={s.value(`every.${k}`)} onChange={e => s.change(`every.${k}`, e.target.value)} />
+            <Act variant="ghost" onRun={() => api<{ job_id: number }>(`/run/${k}`, 'POST').then(r => toast(`${q} queued`, { description: 'It starts as soon as nothing else is running.', action: { label: 'Open job', onClick: () => { location.hash = `/jobs/${r.job_id}` } } }))} title="Queue it now, ahead of the schedule">Run now</Act>
+          </Row>))}
+        <div className="flex items-center gap-3 pt-4"><Act variant="default" onRun={s.save}>Save schedules</Act><span className="text-sm text-muted-foreground" role="status">{s.state}</span></div>
+      </>}</Section>
+      <div className="mt-10"><H2 lead="Edit them under “Research topics” in your goals. A topic pauses after three “not useful” answers in a row.">Research topics</H2></div>
+      {topics.length === 0 && <p className="text-sm text-muted-foreground">No topics yet. <a className="underline" href="#/settings/goals">Add some to your goals.</a></p>}
+      {topics.map(t => <Row key={t.name} q={t.name} hint={t.paused ? 'Paused' : 'Active'}>{t.paused && <Act onRun={() => api('/topics/unpause', 'POST', { name: t.name })}>Unpause</Act>}</Row>)}
+    </>
+  )
+}
+
+function Accounts({ tick }: { tick: number }) {
+  const online = useOnline()
+  const [conns, setConns] = useState<Record<string, { connected: boolean }> | null>(null)
+  const [msg, setMsg] = useState<string | null>(null)
+  const [other, setOther] = useState('')
+  const [filter, setFilter] = useState('')
+  const tools = useFetch<Tool[]>('/tools', tick)
+  const load = useCallback((announce = false) => { setConns(null); setMsg(null); api<Record<string, { connected: boolean }>>('/connections').then(c => { setConns(c); if (announce) setMsg(`Checked just now: ${Object.values(c).filter(v => v.connected).length} connected.`) }, e => setMsg(String(e.message))) }, [])
+  useEffect(() => load(), [load])
+  const connect = (t: string) => {
+    // Open the tab inside the click, or popup blockers stop it; fill in the sign-in URL when it arrives.
+    const tab = window.open('', '_blank')
+    if (tab) tab.opener = null
+    return api<{ redirect_url: string }>(`/connections/${encodeURIComponent(t)}/link`, 'POST').then(
+      r => { if (tab) tab.location.href = r.redirect_url; setMsg(tab ? `Finish connecting ${appName(t)} in the new tab, then press Check again.` : `Open this link to connect ${appName(t)}: ${r.redirect_url}`) },
+      e => { tab?.close(); throw new Error(/redirect_url|No active connection|auth config/i.test(String(e.message)) ? `Composio couldn't start a sign-in for ${appName(t)}. Check that the Composio CLI is logged in (run composio login), then try again.` : String(e.message)) },
+    )
+  }
+  const shown = (tools.data ?? []).filter(t => t.read_only && `${t.slug} ${t.name} ${t.toolkit}`.toLowerCase().includes(filter.toLowerCase()))
+  return (
+    <>
+      <H2 lead="Connected through your Composio login. Personal OS reads from them, and posts only what you approve.">Accounts</H2>
+      {!conns && !msg && <p className="text-sm text-muted-foreground">Checking connections…</p>}
+      {conns && Object.entries(conns).map(([t, v]) => (
+        <Row key={t} q={appName(t)}>{v.connected ? <span className="flex items-center gap-2 text-sm text-muted-foreground"><Dot tone="ok" />Connected</span> : <Act onRun={() => connect(t)}>Connect</Act>}</Row>))}
+      <div className="flex items-center gap-2 py-3">
+        <label className="flex h-9 flex-1 items-center gap-2 rounded-md border px-3 text-muted-foreground focus-within:border-ring"><Plus className="size-4" /><input className="flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-faint" value={other} onChange={e => setOther(e.target.value.toLowerCase().trim())} placeholder="Connect another app, for example notion or slack" aria-label="App to connect" /></label>
+        <Act onRun={() => connect(other)}>Connect</Act><Button variant="ghost" size="sm" onClick={() => load(true)}>Check again</Button>
+      </div>
+      {msg && <p className="text-sm text-muted-foreground" role="status">{msg}</p>}
+      <div className="mt-10"><H2 lead="Every action starts blocked. Only actions Composio marks read-only can be allowed, and each read still needs your click in the chat. Posting stays on the Posts flow.">What the chat may read</H2></div>
+      <div className="flex items-center gap-2 pb-2">
+        <label className="flex h-9 flex-1 items-center gap-2 rounded-md border px-3 text-muted-foreground focus-within:border-ring"><Search className="size-4" /><input className="flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-faint" value={filter} onChange={e => setFilter(e.target.value)} placeholder="Filter actions" aria-label="Filter actions" /></label>
+        <Act onRun={() => api<{ count: number }>('/tools/refresh', 'POST').then(r => { setMsg(`${r.count} actions loaded.`); tools.reload() })}>Refresh actions</Act>
+      </div>
+      <Section f={tools}>{() => shown.length === 0
+        ? <p className="text-sm text-muted-foreground">No read-only actions loaded yet. Connect an app, then press Refresh actions.</p>
+        : shown.slice(0, 300).map(t => (
+          <Row key={t.slug} q={t.name} hint={`${appName(t.toolkit)}, read-only. ${t.description.slice(0, 120)}`}>
+            <div className="inline-flex gap-1 rounded-lg bg-muted p-1" role="group" aria-label={`Permission for ${t.name}`}>
+              {(['blocked', 'allowed'] as const).map(p => <Button key={p} size="sm" variant={t.perm === p ? 'default' : 'ghost'} aria-pressed={t.perm === p} disabled={!online} onClick={() => api(`/tools/${t.slug}`, 'PUT', { perm: p }).then(tools.reload, e => setMsg(String(e.message)))}>{p === 'blocked' ? 'Blocked' : 'Ask me each time'}</Button>)}
+            </div>
+          </Row>))}</Section>
+    </>
+  )
+}
+
+function Files() {
+  const online = useOnline()
+  const [name, setName] = useState<'goals' | 'memory'>('goals')
+  const [text, setText] = useState<string | null>(null)
+  const [orig, setOrig] = useState('')
+  const [path, setPath] = useState('')
+  const [msg, setMsg] = useState<string | null>(null)
+  useEffect(() => { setText(null); api<{ text: string; path: string }>(`/files/${name}`).then(g => { setText(g.text); setOrig(g.text); setPath(g.path) }, e => setMsg(String(e.message))) }, [name])
+  const dirty = text !== null && text !== orig
+  const switchTo = (n: 'goals' | 'memory') => { if (!dirty || confirm('Discard your unsaved changes?')) setName(n) }
+  return (
+    <>
+      <H2 lead={name === 'goals' ? 'Private jobs read all of it. Web jobs (research, ideas, your tasks) only see “Public profile” and “Research topics”.' : 'Facts, decisions, business notes and accomplishments. Private jobs read it; web jobs never do.'}>Goals and memory</H2>
+      <Segmented label="File" className="mb-3 w-fit" value={name} onChange={switchTo} options={[['goals', 'goals.md'], ['memory', 'memory.md']]} />
+      {text === null ? <p className="text-sm text-muted-foreground">Loading…</p> : <Textarea className="font-mono text-[13.5px] leading-6" rows={22} value={text} onChange={e => { setText(e.target.value); setMsg(null) }} aria-label={`${name}.md`} />}
+      <div className="flex items-center gap-3 pt-3">
+        <Act variant="default" onRun={() => api(`/files/${name}`, 'PUT', { text }).then(() => { setOrig(text ?? ''); setMsg('Saved.') })}>Save {name}.md</Act>
+        <span className="text-sm text-muted-foreground">{dirty ? 'Unsaved changes' : msg ?? `Saved at ${path}`}</span>
+        {!online && <span className="text-sm text-bad">The daemon is unreachable.</span>}
+      </div>
+    </>
+  )
+}

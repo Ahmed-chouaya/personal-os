@@ -1,0 +1,494 @@
+mod actions;
+mod api;
+mod chat;
+mod connectors;
+mod db;
+mod models;
+mod ocsandbox;
+mod runner;
+mod sched;
+mod studio;
+mod uploads;
+
+use db::Db;
+use rusqlite::params;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, broadcast};
+
+pub struct App {
+    pub db: Db,
+    pub data: PathBuf,
+    pub changed: broadcast::Sender<()>,
+    /// The running job and its cancel signal.
+    pub running: Mutex<Option<(i64, Arc<Notify>)>>,
+    pub claude: String,
+    pub db_path: PathBuf,
+    /// Reply text pieces from running chat jobs: (job id, text).
+    pub deltas: broadcast::Sender<(i64, String)>,
+    /// Discovered Claude and OpenCode models, with when they were probed (spec v4.3).
+    pub models: tokio::sync::Mutex<Option<(std::time::Instant, models::Catalog)>>,
+    pub opencode: Option<String>,
+}
+
+impl App {
+    /// The model catalog, probed at most every 10 minutes (or now, with `refresh`).
+    pub async fn catalog(&self, refresh: bool) -> models::Catalog {
+        let mut g = self.models.lock().await;
+        if refresh || g.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(600)) {
+            *g = Some((std::time::Instant::now(), models::discover(&self.claude).await));
+        }
+        g.as_ref().unwrap().1.clone()
+    }
+
+    pub fn notify(&self) {
+        let _ = self.changed.send(());
+    }
+    /// The two author-edited files: "goals" or "memory".
+    pub fn file_path(&self, name: &str) -> PathBuf {
+        self.data.join(format!("{name}.md"))
+    }
+    pub fn file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.file_path(name)).unwrap_or_default()
+    }
+    pub fn goals(&self) -> String {
+        self.file("goals")
+    }
+    pub fn projects_root(&self, c: &rusqlite::Connection) -> PathBuf {
+        let s = db::setting(c, "projects_root");
+        if s.trim().is_empty() { home().join("Projects") } else { PathBuf::from(s.trim()) }
+    }
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+}
+
+fn data_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("POS_DATA_DIR") {
+        return d.into();
+    }
+    std::env::var("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|_| home().join(".local/share")).join("personal-os")
+}
+
+fn open_db(data: &Path) -> rusqlite::Connection {
+    std::fs::create_dir_all(data.join("jobs")).expect("create data dir");
+    db::open(&data.join("posd.db")).expect("open database")
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let data = data_dir();
+    match args.first().map(String::as_str) {
+        Some("serve") => serve(data).await,
+        Some("add") if args.len() >= 2 => {
+            let urgent = args.iter().any(|a| a == "--urgent");
+            let text = args[1..].iter().filter(|a| *a != "--urgent").cloned().collect::<Vec<_>>().join(" ");
+            let c = open_db(&data);
+            let title: String = text.chars().take(80).collect();
+            let id = db::add_job(&c, "user", "task", None, &title, &text, if urgent { 0 } else { 1 }).expect("add job");
+            println!("queued job {id}");
+        }
+        _ => eprintln!("usage: posd serve | posd add \"<task>\" [--urgent]"),
+    }
+}
+
+async fn serve(data: PathBuf) {
+    let c = open_db(&data);
+    db::recover(&c).expect("recover jobs");
+    studio::sweep();
+    db::event(&c, None, "daemon", "started");
+    actions::recover(&c);
+    for (name, template) in [("goals.md", sched::GOALS_TEMPLATE), ("memory.md", sched::MEMORY_TEMPLATE)] {
+        if !data.join(name).exists() {
+            std::fs::write(data.join(name), template).expect("write starter file");
+        }
+    }
+    // claude_path is config-only (env), never writable through the API.
+    let claude = std::env::var("POS_CLAUDE").unwrap_or_else(|_| "claude".into());
+    let db_path = data.join("posd.db");
+    let app = Arc::new(App { db: Arc::new(Mutex::new(c)), data, changed: broadcast::channel(64).0, running: Mutex::new(None), claude, db_path, deltas: broadcast::channel(1024).0, models: tokio::sync::Mutex::new(None), opencode: models::opencode_bin() });
+    tokio::spawn(worker(app.clone()));
+    // POS_SCHEDULER=off: no auto jobs at all (isolated test daemons; schedules are also settable per kind).
+    if std::env::var("POS_SCHEDULER").as_deref() != Ok("off") {
+        tokio::spawn(scheduler(app.clone()));
+    }
+    tokio::spawn(actions::executor(app.clone()));
+    api::serve(app).await;
+}
+
+/// Enqueue at most one due auto job when the gate is open. Idle otherwise.
+async fn scheduler(app: Arc<App>) {
+    // Own connection: git calls below are slow and must not hold the API's lock (SQLite WAL allows this).
+    let c = db::open(&app.db_path).expect("open database");
+    let mut last_idle = String::new();
+    // GitHub connection status, rechecked at most hourly so an idle scheduler doesn't call the CLI every minute.
+    let gh = std::cell::Cell::new((0i64, false));
+    loop {
+        {
+            let now = db::now();
+            let busy: i64 = c
+                .query_row("SELECT count(*) FROM jobs WHERE source='auto' AND state IN ('queued','running')", [], |r| r.get(0))
+                .unwrap_or(1);
+            if busy == 0 {
+                let idle = match sched::gate_reason(&c, now) {
+                    Some(r) => format!("paused: {r}"),
+                    None => match sched::next_due(&c, now, &app.goals(), &app.projects_root(&c), &|| {
+                        if now - gh.get().0 > 3600 {
+                            let ok = connectors::connections().map(|v| v["github"]["connected"] == true).unwrap_or(false);
+                            gh.set((now, ok));
+                        }
+                        gh.get().1
+                    }) {
+                        Some(d) => {
+                            let _ = db::add_job(&c, "auto", d.kind, d.topic.as_deref(), &d.title, "", 5);
+                            app.notify();
+                            String::new()
+                        }
+                        None => "idle: nothing due".into(),
+                    },
+                };
+                // Log idle reasons only when they change, so the event log stays readable.
+                if !idle.is_empty() && idle != last_idle {
+                    db::event(&c, None, "scheduler", &idle);
+                    app.notify();
+                }
+                last_idle = idle;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+/// The worker's pick condition (spec v4.6 §6). Under a Claude rate limit only jobs whose own
+/// model is an OpenCode id may run; under the weekly-usage gate, only user jobs (as before).
+pub fn pick_cond(rate_limited: bool) -> &'static str {
+    if rate_limited {
+        "state='queued' AND model LIKE '%/%' ORDER BY priority, id LIMIT 1"
+    } else {
+        "state='queued' AND source='user' ORDER BY priority, id LIMIT 1"
+    }
+}
+
+/// One worker: the subscription is a single rate-limited resource.
+async fn worker(app: Arc<App>) {
+    let c = db::open(&app.db_path).expect("open database");
+    loop {
+        // Subscribe before looking, so a job queued during the lookup still wakes us.
+        let mut woke = app.changed.subscribe();
+        let picked = {
+            let now = db::now();
+            // A Claude rate limit only stops jobs that resolve to a Claude model; a job's own
+            // OpenCode pick wins over the setting (spec v4.6 §6), so those still run.
+            let rate_limited = now < db::setting_i64(&c, "rejected_until");
+            // User jobs first. Budget and cap were checked at enqueue; usage is rechecked here.
+            let cond = if rate_limited {
+                Some(pick_cond(true))
+            } else if sched::usage_reason(&c, now).is_some() {
+                Some(pick_cond(false))
+            } else {
+                Some("state='queued' ORDER BY priority, id LIMIT 1")
+            };
+            cond.and_then(|q| db::jobs_where(&c, q, []).ok()).and_then(|v| v.into_iter().next()).and_then(|job| {
+                let built = match job.kind.as_str() {
+                    "chat" => {
+                        let cx = chat::Context {
+                            goals: &app.goals(),
+                            memory: &app.file("memory"),
+                            status: sched::gate_reason(&c, now).map(|r| format!("Background work paused: {r}")).unwrap_or_else(|| "Background work allowed.".into()),
+                            connected: connectors::connections()
+                                .map(|v| v.as_object().map(|o| o.iter().filter(|(_, x)| x["connected"] == true).map(|(k, _)| k.clone()).collect::<Vec<_>>().join(", ")).unwrap_or_default())
+                                .unwrap_or_default(),
+                        };
+                        Some(chat::prompt(&c, &job, &cx))
+                    }
+                    "creative" => Some(chat::creative_prompt(&job.prompt)),
+                    "studio" => Some("Read BRIEF.md in your working folder and make what it describes.".to_string()),
+                    _ => sched::build_prompt(&c, &job, &app.goals(), &app.file("memory"), &app.projects_root(&c), now),
+                };
+                let Some(prompt) = built else {
+                    let _ = c.execute("UPDATE jobs SET state='failed', error='unknown job kind' WHERE id=?1 AND state='queued'", [job.id]);
+                    db::event(&c, Some(job.id), "failed", "unknown job kind");
+                    return None;
+                };
+                let n = c
+                    .execute(
+                        "UPDATE jobs SET state='running', started_at=?1, attempts=attempts+1, sent_prompt=?2, error=NULL WHERE id=?3 AND state='queued'",
+                        params![now, prompt, job.id],
+                    )
+                    .unwrap_or(0);
+                (n == 1).then(|| {
+                    db::event(&c, Some(job.id), "running", &job.title);
+                    (job, prompt)
+                })
+            })
+        };
+        let Some((job, prompt)) = picked else {
+            // Every enqueue calls app.notify(); the sleep only catches due retries and gate changes.
+            tokio::select! { _ = tokio::time::sleep(Duration::from_secs(3)) => {}, _ = woke.recv() => {} }
+            continue;
+        };
+        app.notify();
+        let cancel = Arc::new(Notify::new());
+        *app.running.lock().unwrap() = Some((job.id, cancel.clone()));
+        let dir = app.data.join("jobs").join(job.id.to_string());
+        let _ = std::fs::create_dir_all(&dir);
+        // A chat message may pick its own model and effort; a job uses the `model` setting (spec v4.5).
+        // Either may be a Claude model or an OpenCode `provider/model`, already validated when saved or queued.
+        let setting = db::setting(&c, "model");
+        let chosen = job.model.clone().unwrap_or(setting);
+        let model = if model_arg(&chosen) { chosen } else { "sonnet".into() };
+        let oc = model.contains('/');
+        let effort = job.effort.as_deref().filter(|e| if oc { safe_arg(e) } else { valid_effort(e) });
+        // Model gates before any workspace is prepared (spec v4.6 §5): no wasted auth copy.
+        // The provider gate is part of the sandbox stack (the allowlist only covers OpenCode
+        // providers), so it is skipped under the e2e gate like everything else in ocsandbox.
+        if oc && job.kind == "studio" && studio::sandbox_on() && !ocsandbox::provider_ok(&model) {
+            *app.running.lock().unwrap() = None;
+            finish(&app, &job, runner::Outcome::Crashed(format!("Studio on OpenCode supports the OpenCode providers; {model} is not one. Pick an opencode model or a Claude model."), runner::RunResult::default()));
+            app.notify();
+            continue;
+        }
+        // A model that cannot call tools cannot do the kinds that need them; refuse before spending a run.
+        if oc && runner::needs_tools(&job.kind) && app.catalog(false).await.find(&model).is_some_and(|m| !m.tools) {
+            *app.running.lock().unwrap() = None;
+            finish(&app, &job, runner::Outcome::Crashed(format!("{} cannot use tools; pick another model for {} jobs", model, job.kind), runner::RunResult::default()));
+            app.notify();
+            continue;
+        }
+        // Studio: a fresh sandboxed workspace, or a plain failure before anything runs.
+        let sandbox = if job.kind == "studio" {
+            let prepared = { let c = app.db.lock().unwrap(); studio::prepare(&app.data, &c, &job, &sched::section(&app.goals(), "Public profile"), oc) };
+            match prepared {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    *app.running.lock().unwrap() = None;
+                    studio::cleanup(job.id);
+                    finish(&app, &job, runner::Outcome::Crashed(e, runner::RunResult::default()));
+                    app.notify();
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        // eng_review works inside its repo (scheduler picked it under projects_root); everything else in its job folder.
+        let cwd = match (job.kind.as_str(), job.topic.as_deref()) {
+            ("eng_review", Some(r)) if Path::new(r).join(".git").exists() => PathBuf::from(r),
+            _ => sandbox.as_ref().map(|s| s.workspace.clone()).unwrap_or_else(|| dir.clone()),
+        };
+        // Record what actually ran, so the job page shows the engine and model for background jobs too.
+        let _ = c.execute("UPDATE jobs SET model=?1, effort=?2 WHERE id=?3", params![model, effort, job.id]);
+        let atts: Vec<uploads::Attachment> = job.attachments.as_deref().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+        // Studio files go to the workspace's inputs/ instead of the prompt.
+        let mut content = (!atts.is_empty() && sandbox.is_none()).then(|| uploads::content(&prompt, &dir, &atts));
+        // OpenCode takes the text (attached text files already inlined) on stdin and images or PDFs as --file;
+        // a studio job's inputs are already in its workspace, so it never passes host paths (spec v4.6 §5).
+        let mut prompt = prompt;
+        let files: Vec<PathBuf> = if oc && sandbox.is_none() { atts.iter().filter(|a| a.kind != "text").map(|a| dir.join("attachments").join(&a.file)).collect() } else { vec![] };
+        if oc {
+            if let Some(t) = content.take().and_then(|c| c[0]["text"].as_str().map(String::from)) {
+                prompt = t;
+            }
+        }
+        let bin = if oc { app.opencode.clone().unwrap_or_else(|| "opencode".into()) } else { app.claude.clone() };
+        let tx = app.deltas.clone();
+        let jid = job.id;
+        let send = move |d: String| { let _ = tx.send((jid, d)); };
+        let stream: Option<&(dyn Fn(String) + Send + Sync)> = if job.kind == "chat" { Some(&send) } else { None };
+        let outcome = runner::run(&bin, &model, effort, &job.kind, &prompt, content.as_deref(), &files, sandbox.as_ref(), &cwd, &dir, &cancel, stream).await;
+        *app.running.lock().unwrap() = None;
+        // Sandbox proxy denials become job events (spec v4.6 §4.3): an injection attempt is visible.
+        if let runner::Outcome::Finished(ref r) | runner::Outcome::Crashed(_, ref r) = outcome {
+            for why in &r.denials {
+                db::event(&c, Some(job.id), "sandbox", why);
+            }
+        }
+        finish(&app, &job, outcome);
+        if sandbox.is_some() {
+            studio::cleanup(job.id);
+        }
+        app.notify();
+    }
+}
+
+fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
+    use runner::Outcome::*;
+    let c = app.db.lock().unwrap();
+    let now = db::now();
+    let attempts = job.attempts + 1;
+    let res = match &outcome {
+        Finished(r) | Crashed(_, r) => Some(r),
+        Cancelled => None,
+    };
+    if let Some(r) = res {
+        if let Some((u, t)) = r.usage {
+            let _ = db::set_setting(&c, "usage_json", &serde_json::json!({"utilization": u, "resets_at": t, "observed_at": now}).to_string());
+        }
+        if let Some(until) = r.rejected_until {
+            let _ = db::set_setting(&c, "rejected_until", &until.to_string());
+            if job.kind == "studio" {
+                // Never requeued: a rerun spends real time and its workspace is gone (v4.4 §9 B6).
+                let msg = "Claude's usage limit was reached; press Try again later";
+                let _ = c.execute("UPDATE jobs SET state='failed', finished_at=?1, error=?2 WHERE id=?3 AND state='running'", params![now, msg, job.id]);
+                db::event(&c, Some(job.id), "failed", msg);
+                return;
+            }
+            // A rejection is not the job's fault: requeue without using an attempt.
+            let _ = c.execute("UPDATE jobs SET state='queued', attempts=attempts-1, error='rate limited' WHERE id=?1 AND state='running'", [job.id]);
+            db::event(&c, Some(job.id), "rate_limited", &format!("requeued; paused until {}", sched::fmt_ts(until)));
+            return;
+        }
+    }
+    // Every transition checks state='running' so a cancel and a finish cannot both win.
+    let (state, msg) = match outcome {
+        Cancelled => ("cancelled", "cancelled by user".to_string()),
+        Finished(r) => {
+            let ok = !r.is_error && r.subtype == "success";
+            let _ = c.execute(
+                "UPDATE jobs SET state=?1, finished_at=?2, output=?3, error=?4, num_turns=?5, cost_usd=?6, session_id=?7 WHERE id=?8 AND state='running'",
+                params![
+                    if ok { "succeeded" } else { "failed" },
+                    now,
+                    r.output,
+                    (!ok).then(|| error_text(&r)),
+                    r.num_turns,
+                    r.cost_usd,
+                    r.session_id,
+                    job.id
+                ],
+            );
+            db::event(&c, Some(job.id), if ok { "succeeded" } else { "failed" }, &job.title);
+            if ok {
+                after_success(app, &c, job, r.output.as_deref().unwrap_or(""));
+            }
+            return;
+        }
+        Crashed(e, _) if attempts < 2 && job.kind != "studio" => {
+            let _ = c.execute("UPDATE jobs SET state='queued', error=?1 WHERE id=?2 AND state='running'", params![e, job.id]);
+            db::event(&c, Some(job.id), "retry", &e);
+            return;
+        }
+        // A studio run that hit the wall keeps whatever it had published to outputs/ (v4.6): the
+        // workspace is about to be deleted, so salvage the partial cut instead of losing the run.
+        Crashed(e, r) if job.kind == "studio" && r.timed_out => {
+            let names = studio::collect(&app.data, &c, job.id, &studio::workspace(job.id));
+            if names.is_empty() {
+                ("failed", format!("{e}. Try again with a longer Studio time limit in Settings, or pick a stronger model."))
+            } else {
+                db::event(&c, Some(job.id), "deliverables", &names.join(", "));
+                ("failed", format!("{e}; the files it had finished are saved (partial). Try again with a longer Studio time limit in Settings, or pick a stronger model."))
+            }
+        }
+        Crashed(e, _) => ("failed", e),
+    };
+    let _ = c.execute("UPDATE jobs SET state=?1, finished_at=?2, error=?3 WHERE id=?4 AND state='running'", params![state, now, msg, job.id]);
+    db::event(&c, Some(job.id), state, &msg);
+}
+
+/// Chat replies become proposal cards; creatives become PNGs.
+fn after_success(app: &App, c: &rusqlite::Connection, job: &db::Job, output: &str) {
+    match job.kind.as_str() {
+        "chat" => {
+            let (props, errs) = chat::parse_proposals(output);
+            for p in props {
+                let payload = match &p {
+                    chat::Proposal::Research { query } => serde_json::json!({"query": query}),
+                    chat::Proposal::Read { slug, args } => serde_json::json!({"slug": slug, "args": args}),
+                    chat::Proposal::Post { platform, text, title, subreddit, creative_job_id } => {
+                        serde_json::json!({"platform": platform, "text": text, "title": title, "subreddit": subreddit, "creative_job_id": creative_job_id})
+                    }
+                    chat::Proposal::Memory { text } => serde_json::json!({"text": text}),
+                    chat::Proposal::Creative { brief } => serde_json::json!({"brief": brief}),
+                    chat::Proposal::Studio { brief } => serde_json::json!({"brief": brief}),
+                };
+                let _ = c.execute(
+                    "INSERT INTO proposals(thread_id,job_id,kind,payload,created_at) VALUES(?1,?2,?3,?4,?5)",
+                    params![job.thread_id.unwrap_or(0), job.id, p.kind(), payload.to_string(), db::now()],
+                );
+            }
+            for e in errs {
+                db::event(c, Some(job.id), "proposal_rejected", &e);
+            }
+        }
+        "studio" => {
+            let names = studio::collect(&app.data, c, job.id, &studio::workspace(job.id));
+            if names.is_empty() {
+                let msg = "The studio job finished without writing any files to outputs/";
+                let _ = c.execute("UPDATE jobs SET state='failed', error=?1 WHERE id=?2", params![msg, job.id]);
+                db::event(c, Some(job.id), "failed", msg);
+            } else {
+                db::event(c, Some(job.id), "deliverables", &names.join(", "));
+            }
+        }
+        "creative" => {
+            let res = chat::extract_svg(output)
+                .ok_or_else(|| "no <svg> in the reply".to_string())
+                .and_then(|svg| chat::render_png(svg, &actions::creative_path(&app.data, job.id)));
+            if let Err(e) = res {
+                let _ = c.execute("UPDATE jobs SET state='failed', error=?1 WHERE id=?2", params![format!("creative: {e}"), job.id]);
+                db::event(c, Some(job.id), "failed", &format!("creative: {e}"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Model names only: no leading dash, so a setting can never become a CLI flag.
+/// Why a finished run failed. Claude Code can report `is_error` with subtype "success" (an expired login, for example):
+/// then its result text is the real reason, not the subtype (work review finding 7).
+pub fn error_text(r: &runner::RunResult) -> String {
+    match r.output.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
+        Some(o) if r.subtype == "success" || r.subtype.is_empty() => o.chars().take(400).collect(),
+        _ => format!("agent error: {}", r.subtype),
+    }
+}
+
+/// A value passed as one CLI argument: no leading dash, no spaces or shell-ish characters.
+pub fn safe_arg(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 120 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._:-".contains(c))
+}
+
+/// A model a job may run on: a Claude name, or an OpenCode `provider/model` (spec v4.5).
+pub fn model_arg(m: &str) -> bool {
+    valid_model(m) || (m.contains('/') && safe_arg(m))
+}
+
+/// The `claude --effort` levels (Claude Code 2.1.333); anything else is refused.
+pub fn valid_effort(e: &str) -> bool {
+    matches!(e, "low" | "medium" | "high" | "xhigh" | "max")
+}
+
+pub fn valid_model(m: &str) -> bool {
+    !m.is_empty() && m.len() <= 40 && m.starts_with(|ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit()) && m.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '.' || ch == '-')
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pick_conditions_gate_by_the_jobs_own_engine() {
+        // Under a Claude rate limit, only jobs whose own model is an OpenCode id run (spec v4.6 §6).
+        assert!(super::pick_cond(true).contains("model LIKE '%/%'"));
+        assert!(!super::pick_cond(true).contains("source='user'"), "an OpenCode auto job is not Claude's to block");
+        // Under the weekly-usage gate, user jobs only, as before.
+        assert!(super::pick_cond(false).contains("source='user'") && !super::pick_cond(false).contains("LIKE"));
+    }
+
+    #[test]
+    fn error_text_prefers_the_result_when_subtype_says_success() {
+        let r = crate::runner::RunResult { is_error: true, subtype: "success".into(), output: Some("Failed to authenticate: run claude auth login".into()), ..Default::default() };
+        assert_eq!(crate::error_text(&r), "Failed to authenticate: run claude auth login");
+        let m = crate::runner::RunResult { is_error: true, subtype: "error_max_turns".into(), output: None, ..Default::default() };
+        assert_eq!(crate::error_text(&m), "agent error: error_max_turns");
+    }
+
+    #[test]
+    fn model_names() {
+        assert!(super::valid_model("sonnet") && super::valid_model("claude-opus-5-5"));
+        assert!(!super::valid_model("--dangerously-skip-permissions") && !super::valid_model("a b") && !super::valid_model(""));
+        assert!(super::model_arg("testprov/test-free") && super::model_arg("openrouter/anthropic/claude-sonnet-5.5"));
+        assert!(!super::model_arg("--danger") && !super::model_arg("a b/c"));
+    }
+}

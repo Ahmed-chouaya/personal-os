@@ -1,0 +1,1154 @@
+use crate::{App, actions, chat, connectors, db, sched, uploads};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade, ws::Message},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+};
+use rusqlite::params;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::HashMap, sync::Arc};
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
+
+type S = State<Arc<App>>;
+type R = Result<Json<Value>, (StatusCode, String)>;
+
+fn port() -> u16 {
+    std::env::var("POS_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7878)
+}
+
+fn err(e: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+fn bad(m: &str) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, m.to_string())
+}
+
+pub async fn serve(app: Arc<App>) {
+    let dist = std::env::var("POS_DASHBOARD").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../dashboard/dist").into());
+    let api = Router::new()
+        .route("/status", get(status))
+        .route("/jobs", get(list_jobs).post(create_job))
+        .route("/jobs/{id}", get(job))
+        .route("/jobs/{id}/cancel", post(cancel))
+        .route("/jobs/{id}/score", post(score))
+        .route("/jobs/{id}/retry", post(retry))
+        .route("/jobs/{id}/dismiss", post(dismiss_job))
+        .route("/proposals", get(list_proposals))
+        .route("/run/{kind}", post(run_now))
+        .route("/chat", post(chat_stream))
+        .route("/models", get(list_models))
+        .route("/uploads", post(upload).layer(DefaultBodyLimit::max(uploads::MAX_UPLOAD)))
+        .route("/inbox", get(inbox))
+        .route("/events", get(events))
+        .route("/files/{name}", get(get_file).put(put_file))
+        .route("/connections", get(connections))
+        .route("/connections/{toolkit}/link", post(link))
+        .route("/actions", get(list_actions).post(create_action))
+        .route("/actions/{id}/cancel", post(cancel_action))
+        .route("/actions/{id}/resolve", post(resolve_action))
+        .route("/opportunities", get(list_opps).post(create_opp))
+        .route("/opportunities/{id}", put(update_opp))
+        .route("/threads", get(list_threads).post(create_thread))
+        .route("/threads/{id}", get(thread))
+        .route("/threads/{id}/messages", post(send_message))
+        .route("/proposals/{id}/accept", post(accept))
+        .route("/proposals/{id}/dismiss", post(dismiss))
+        .route("/tools", get(list_tools))
+        .route("/tools/refresh", post(refresh_tools))
+        .route("/tools/{slug}", put(set_tool))
+        .route("/settings", get(get_settings).put(put_settings))
+        .route("/topics/unpause", post(unpause))
+        .route("/ws", get(ws));
+    let router = Router::new()
+        .nest("/api", api)
+        .route("/creatives/{file}", get(creative))
+        .route("/attachments/{job}/{n}", get(attachment))
+        .route("/deliverables/{id}", get(deliverable))
+        .fallback_service(ServeDir::new(&dist).fallback(ServeFile::new(format!("{dist}/index.html"))))
+        .layer(middleware::from_fn(guard))
+        // Revalidate always, so an upgraded daemon never serves a browser an old bundle from cache.
+        .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
+        .with_state(app);
+    let addr = format!("127.0.0.1:{}", port());
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind 127.0.0.1 port");
+    eprintln!("posd listening on http://{addr}");
+    axum::serve(listener, router).await.expect("server");
+}
+
+fn check(req: &Request) -> Option<&'static str> {
+    let p = port();
+    let hosts = [format!("127.0.0.1:{p}"), format!("localhost:{p}")];
+    let h = |n: header::HeaderName| req.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if !hosts.contains(&h(header::HOST)) {
+        return Some("bad host");
+    }
+    let path = req.uri().path();
+    if path == "/api/ws" {
+        let origins = hosts.iter().map(|h| format!("http://{h}")).collect::<Vec<_>>();
+        if !origins.contains(&h(header::ORIGIN)) {
+            return Some("bad origin");
+        }
+    } else if path.starts_with("/api/") && req.headers().get("x-pos").and_then(|v| v.to_str().ok()) != Some("1") {
+        return Some("missing X-POS header");
+    }
+    None
+}
+
+/// Exact Host match (blocks DNS rebinding); custom header on every API call (blocks other web pages
+/// and agents' WebFetch, which cannot set headers); exact Origin on the WebSocket; strict CSP so
+/// rendered agent output cannot load remote images or scripts.
+async fn guard(req: Request, next: Next) -> Response {
+    if let Some(deny) = check(&req) {
+        return (StatusCode::FORBIDDEN, deny).into_response();
+    }
+    let mut res = next.run(req).await;
+    // A handler's own, stricter policy (studio downloads) is kept.
+    res.headers_mut().entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(
+        "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+    ));
+    res
+}
+
+async fn status(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    let now = db::now();
+    let running = app.running.lock().unwrap().as_ref().map(|(id, _)| *id);
+    let queued: i64 = c.query_row("SELECT count(*) FROM jobs WHERE state='queued'", [], |r| r.get(0)).map_err(err)?;
+    let brief = db::jobs_where(&c, "kind='brief' AND state='succeeded' ORDER BY id DESC LIMIT 1", []).map_err(err)?.into_iter().next();
+    let usage: Value = serde_json::from_str(&db::setting(&c, "usage_json")).unwrap_or(Value::Null);
+    let topics: Vec<Value> = sched::parse_topics(&app.goals())
+        .into_iter()
+        .map(|t| json!({"name": t, "paused": sched::topic_paused(&c, &t)}))
+        .collect();
+    let last_idle: Option<String> = c
+        .query_row("SELECT message FROM events WHERE kind='scheduler' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+        .ok();
+    Ok(Json(json!({
+        "now": now,
+        "gate": sched::gate_reason(&c, now),
+        "scheduler": last_idle,
+        "usage": usage,
+        "rejected_until": db::setting_i64(&c, "rejected_until"),
+        "running": running.and_then(|id| db::get_job(&c, id).ok().flatten()),
+        "queued": queued,
+        "inbox": sched::inbox_count(&c, now),
+        "brief": brief,
+        "topics": topics,
+        "data_dir": app.data,
+        "projects_root": app.projects_root(&c),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ListQ {
+    limit: Option<i64>,
+}
+
+async fn list_jobs(State(app): S, Query(q): Query<ListQ>) -> R {
+    let c = app.db.lock().unwrap();
+    let jobs = db::jobs_where(&c, "1 ORDER BY id DESC LIMIT ?1", [q.limit.unwrap_or(100).clamp(1, 500)]).map_err(err)?;
+    Ok(Json(json!(jobs)))
+}
+
+async fn job(State(app): S, Path(id): Path<i64>) -> R {
+    let job = db::get_job(&app.db.lock().unwrap(), id).map_err(err)?.ok_or((StatusCode::NOT_FOUND, "no such job".to_string()))?;
+    let transcript = std::fs::read_to_string(app.data.join("jobs").join(id.to_string()).join("transcript.jsonl")).unwrap_or_default();
+    let mut v = json!(job);
+    v["steps"] = json!(crate::runner::steps_from_transcript(&transcript));
+    v["deliverables"] = json!(crate::studio::list(&app.db.lock().unwrap(), "job_id=?1", [id]));
+    Ok(Json(v))
+}
+
+/// Kinds that may be retried. Chat turns and account reads are not: the author re-asks instead.
+const RETRYABLE: &[&str] = &["task", "creative", "studio", "brief", "weekly_review", "eng_review", "drafts", "github_profile", "career", "ideas", "research"];
+
+#[derive(Deserialize)]
+struct ChatReq {
+    thread_id: i64,
+    text: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
+fn proposals_for(c: &rusqlite::Connection, job: i64) -> Vec<Value> {
+    c.prepare("SELECT id,thread_id,job_id,kind,payload,state FROM proposals WHERE job_id=?1 ORDER BY id")
+        .and_then(|mut st| {
+            st.query_map([job], |r| {
+                Ok(json!({"id": r.get::<_, i64>(0)?, "thread_id": r.get::<_, i64>(1)?, "job_id": r.get::<_, i64>(2)?, "kind": r.get::<_, String>(3)?,
+                    "payload": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(Value::Null), "state": r.get::<_, String>(5)?}))
+            })?
+            .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// AI SDK UI "UI message stream": queues a chat turn and streams its reply as it is written.
+/// History stays in SQLite; the client sends only the new message and the thread id.
+async fn chat_stream(State(app): S, Json(b): Json<ChatReq>) -> Result<Response, (StatusCode, String)> {
+    use axum::response::sse::{Event, Sse};
+    let text = b.text.trim().to_string();
+    if text.is_empty() || text.chars().count() > 10_000 {
+        return Err(bad("message must be 1..10000 characters"));
+    }
+    // Model, effort and attachments are checked here, in Rust, before anything is queued (spec v4.2).
+    let model = b.model.filter(|m| !m.is_empty());
+    let effort = b.effort.filter(|e| !e.is_empty());
+    match model.as_deref() {
+        // Only models the daemon discovered (or plain Claude names) run; OpenCode ids always need the catalog.
+        Some(m) => {
+            let cached = app.models.lock().await.as_ref().map(|(_, c)| c.clone());
+            let cat = match cached { Some(c) if c.find(m).is_some() || !m.contains('/') => c, _ => app.catalog(false).await };
+            crate::models::check(Some(&cat), m, effort.as_deref()).map_err(|e| bad(&e))?;
+        }
+        None if effort.as_deref().is_some_and(|e| !crate::valid_effort(e)) => return Err(bad("effort must be low, medium, high, xhigh or max")),
+        None => {}
+    }
+    if b.attachments.len() > uploads::MAX_FILES || b.attachments.iter().any(|id| !uploads::valid_id(id) || !app.data.join("uploads").join(id).exists()) {
+        return Err(bad("an attachment expired or is unknown; attach it again"));
+    }
+    let mut deltas = app.deltas.subscribe(); // subscribe before queueing so no piece is missed
+    let jid = {
+        let c = app.db.lock().unwrap();
+        let title: String = c.query_row("SELECT title FROM threads WHERE id=?1", [b.thread_id], |r| r.get(0)).map_err(|_| (StatusCode::NOT_FOUND, "no such thread".to_string()))?;
+        if title == "New chat" {
+            let _ = c.execute("UPDATE threads SET title=?1 WHERE id=?2", params![text.chars().take(60).collect::<String>(), b.thread_id]);
+        }
+        let id = db::add_thread_job(&c, b.thread_id, "chat", &text.chars().take(80).collect::<String>(), &text, 0).map_err(err)?;
+        // Stored in the same lock, before the worker is woken, so the run always sees them.
+        let atts = uploads::take(&app.data, &b.attachments, &app.data.join("jobs").join(id.to_string())).map_err(|e| {
+            let _ = c.execute("UPDATE jobs SET state='cancelled', error=?1 WHERE id=?2", params![e, id]);
+            bad(&e)
+        })?;
+        c.execute(
+            "UPDATE jobs SET model=?1, effort=?2, attachments=?3 WHERE id=?4",
+            params![model, effort, (!atts.is_empty()).then(|| serde_json::to_string(&atts).unwrap()), id],
+        )
+        .map_err(err)?;
+        id
+    };
+    app.notify();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Value>(256);
+    let app2 = app.clone();
+    tokio::spawn(async move {
+        let send = |v: Value| { let tx = tx.clone(); async move { tx.send(v).await.is_ok() } };
+        let tid = format!("t{jid}");
+        let mut filter = crate::runner::ReplyFilter::default();
+        let mut started = false;
+        let mut waiting_said = false;
+        if !send(json!({"type": "start", "messageId": format!("job-{jid}")})).await { return; }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25 * 60);
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(400));
+        loop {
+            tokio::select! {
+                d = deltas.recv() => match d {
+                    Ok((j, piece)) if j == jid => {
+                        let out = filter.feed(&piece);
+                        if !out.is_empty() {
+                            if !started { started = true; if !send(json!({"type": "text-start", "id": tid})).await { return; } }
+                            if !send(json!({"type": "text-delta", "id": tid, "delta": out})).await { return; }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return,
+                },
+                _ = tick.tick() => {
+                    let job = { let c = app2.db.lock().unwrap(); db::get_job(&c, jid).ok().flatten() };
+                    let Some(job) = job else { let _ = send(json!({"type": "error", "errorText": "the message was lost"})).await; break; };
+                    let running = app2.running.lock().unwrap().as_ref().map(|(r, _)| *r);
+                    if job.state == "queued" && !waiting_said {
+                        if let Some(r) = running.filter(|r| *r != jid) {
+                            waiting_said = true;
+                            let _ = send(json!({"type": "data-status", "data": {"text": format!("Waiting for job #{r} to finish first")}, "transient": true})).await;
+                        }
+                    }
+                    match job.state.as_str() {
+                        "succeeded" => {
+                            let rest = filter.finish();
+                            // No live pieces (or a fake runner): send the whole reply at once.
+                            let body = if filter.emitted_any() || !rest.is_empty() { rest } else { crate::chat::strip_proposals(job.output.as_deref().unwrap_or("")).to_string() };
+                            if !body.is_empty() || !started {
+                                if !started { let _ = send(json!({"type": "text-start", "id": tid})).await; }
+                                if !body.is_empty() { let _ = send(json!({"type": "text-delta", "id": tid, "delta": body})).await; }
+                            }
+                            let _ = send(json!({"type": "text-end", "id": tid})).await;
+                            let props = { let c = app2.db.lock().unwrap(); proposals_for(&c, jid) };
+                            for p in props { let _ = send(json!({"type": "data-proposal", "id": format!("p{}", p["id"]), "data": p})).await; }
+                            break;
+                        }
+                        "failed" | "cancelled" => {
+                            if started { let _ = send(json!({"type": "text-end", "id": tid})).await; }
+                            let _ = send(json!({"type": "error", "errorText": job.error.unwrap_or_else(|| "the reply failed".into())})).await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    if tokio::time::Instant::now() > deadline { let _ = send(json!({"type": "error", "errorText": "no reply after 25 minutes"})).await; break; }
+                }
+            }
+        }
+        let _ = send(json!({"type": "finish"})).await;
+    });
+    let stream = futures_util::stream::unfold((rx, false), |(mut rx, done)| async move {
+        if done { return None; }
+        match rx.recv().await {
+            Some(v) => Some((Ok::<_, std::convert::Infallible>(Event::default().data(v.to_string())), (rx, false))),
+            None => Some((Ok(Event::default().data("[DONE]")), (rx, true))),
+        }
+    });
+    let mut res = Sse::new(stream).into_response();
+    res.headers_mut().insert("x-vercel-ai-ui-message-stream", HeaderValue::from_static("v1"));
+    Ok(res)
+}
+
+/// Scheduled kinds the author can start by hand. Research needs a topic and eng_review a repo, so they are not here.
+const RUN_NOW: &[&str] = &["brief", "weekly_review", "drafts", "github_profile", "career", "ideas"];
+
+async fn run_now(State(app): S, Path(kind): Path<String>) -> R {
+    if !RUN_NOW.contains(&kind.as_str()) {
+        return Err(bad("this job can only run on its schedule"));
+    }
+    let c = app.db.lock().unwrap();
+    let label = match kind.as_str() { "brief" => "Daily brief", "weekly_review" => "Weekly review", "drafts" => "Post drafts", "github_profile" => "GitHub profile review", "career" => "Career review", _ => "New ideas" };
+    // Source `user`: the author asked for it, so it runs ahead of background work and outside the daily budget.
+    let id = db::add_job(&c, "user", &kind, None, &format!("{label}, run by you"), "", 1).map_err(err)?;
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"job_id": id})))
+}
+
+fn can_retry(state: &str, kind: &str) -> bool {
+    matches!(state, "failed" | "cancelled") && RETRYABLE.contains(&kind)
+}
+
+async fn retry(State(app): S, Path(id): Path<i64>) -> R {
+    let c = app.db.lock().unwrap();
+    let j = db::get_job(&c, id).map_err(err)?.ok_or(bad("no such job"))?;
+    if !can_retry(&j.state, &j.kind) {
+        return Err(bad("only failed or cancelled jobs of a retryable kind can run again"));
+    }
+    // Research that came from a chat proposal sends text out again, so it needs a fresh click.
+    if j.kind == "task" && j.thread_id.is_some() {
+        c.execute(
+            "INSERT INTO proposals(thread_id,job_id,kind,payload,created_at) VALUES(?1,?2,'research',?3,?4)",
+            params![j.thread_id, j.id, json!({"query": j.prompt}).to_string(), db::now()],
+        )
+        .map_err(err)?;
+        drop(c);
+        app.notify();
+        return Ok(Json(json!({"ok": true, "proposal": true})));
+    }
+    let new = db::add_job(&c, &j.source, &j.kind, j.topic.as_deref(), &j.title, &j.prompt, j.priority).map_err(err)?;
+    if let Some(t) = j.thread_id {
+        let _ = c.execute("UPDATE jobs SET thread_id=?1 WHERE id=?2", params![t, new]);
+    }
+    // A studio rerun keeps its brief, model and input files, and starts in a fresh workspace.
+    if j.kind == "studio" {
+        copy_attachments(&app.data, j.id, new, j.attachments.as_deref());
+        let _ = c.execute("UPDATE jobs SET model=?1, effort=?2, attachments=?3 WHERE id=?4", params![j.model, j.effort, j.attachments, new]);
+    }
+    db::event(&c, Some(new), "retry", &format!("run again from job #{id}"));
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"ok": true, "job_id": new})))
+}
+
+async fn dismiss_job(State(app): S, Path(id): Path<i64>) -> R {
+    let c = app.db.lock().unwrap();
+    if c.execute("UPDATE jobs SET dismissed_at=?1 WHERE id=?2 AND state='failed'", params![db::now(), id]).map_err(err)? == 0 {
+        return Err(bad("only failed jobs can be dismissed"));
+    }
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct PropQ {
+    state: Option<String>,
+}
+
+async fn list_proposals(State(app): S, Query(q): Query<PropQ>) -> R {
+    let c = app.db.lock().unwrap();
+    let mut st = c
+        .prepare("SELECT p.id,p.thread_id,p.job_id,p.kind,p.payload,p.state,p.created_at,t.title FROM proposals p JOIN threads t ON t.id=p.thread_id WHERE (?1 IS NULL OR p.state=?1) ORDER BY p.id DESC LIMIT 200")
+        .map_err(err)?;
+    let rows: Vec<Value> = st
+        .query_map([q.state], |r| {
+            Ok(json!({"id": r.get::<_, i64>(0)?, "thread_id": r.get::<_, i64>(1)?, "job_id": r.get::<_, i64>(2)?, "kind": r.get::<_, String>(3)?,
+                "payload": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(Value::Null), "state": r.get::<_, String>(5)?,
+                "created_at": r.get::<_, i64>(6)?, "thread_title": r.get::<_, String>(7)?}))
+        })
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
+    Ok(Json(json!(rows)))
+}
+
+#[derive(Deserialize)]
+struct NewJob {
+    prompt: String,
+    title: Option<String>,
+    #[serde(default)]
+    urgent: bool,
+}
+
+async fn create_job(State(app): S, Json(b): Json<NewJob>) -> R {
+    let prompt = b.prompt.trim();
+    if prompt.is_empty() || prompt.len() > 20_000 {
+        return Err(bad("prompt must be 1..20000 characters"));
+    }
+    let title = b.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| prompt.chars().take(80).collect());
+    let id = {
+        let c = app.db.lock().unwrap();
+        db::add_job(&c, "user", "task", None, title.trim(), prompt, if b.urgent { 0 } else { 1 }).map_err(err)?
+    };
+    app.notify();
+    Ok(Json(json!({"id": id})))
+}
+
+async fn cancel(State(app): S, Path(id): Path<i64>) -> R {
+    let running = app.running.lock().unwrap().clone();
+    if let Some((_, n)) = running.filter(|(rid, _)| *rid == id) {
+        n.notify_one(); // the worker marks it cancelled once the process group is gone
+        return Ok(Json(json!({"ok": true, "note": "stopping"})));
+    }
+    let c = app.db.lock().unwrap();
+    let n = c
+        .execute("UPDATE jobs SET state='cancelled', finished_at=?1 WHERE id=?2 AND state='queued'", params![db::now(), id])
+        .map_err(err)?;
+    if n == 0 {
+        return Err(bad("job is not queued or running"));
+    }
+    db::event(&c, Some(id), "cancelled", "cancelled by user");
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct Score {
+    score: i64,
+    reason: Option<String>,
+    note: Option<String>,
+}
+
+async fn score(State(app): S, Path(id): Path<i64>, Json(b): Json<Score>) -> R {
+    if b.score != 1 && b.score != -1 {
+        return Err(bad("score must be 1 or -1"));
+    }
+    let c = app.db.lock().unwrap();
+    let job = db::get_job(&c, id).map_err(err)?.ok_or(bad("no such job"))?;
+    if job.state != "succeeded" {
+        return Err(bad("only finished results can be scored"));
+    }
+    c.execute(
+        "UPDATE jobs SET score=?1, score_reason=?2, score_note=?3, scored_at=?4 WHERE id=?5",
+        params![b.score, b.reason.map(|s| s.chars().take(100).collect::<String>()), b.note.map(|s| s.chars().take(2000).collect::<String>()), db::now(), id],
+    )
+    .map_err(err)?;
+    db::event(&c, Some(id), "scored", &format!("{} {}", if b.score > 0 { "useful" } else { "not useful" }, job.title));
+    let paused = job.kind == "research" && b.score < 0 && job.topic.as_deref().is_some_and(|t| sched::maybe_pause_topic(&c, t));
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"ok": true, "topic_paused": paused})))
+}
+
+async fn inbox(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    let jobs = db::jobs_where(
+        &c,
+        "state='succeeded' AND score IS NULL AND kind!='brief' AND thread_id IS NULL AND finished_at>=?1 ORDER BY id DESC",
+        [db::now() - sched::INBOX_DAYS * 86400],
+    )
+    .map_err(err)?;
+    Ok(Json(json!(jobs)))
+}
+
+#[derive(Deserialize)]
+struct EventsQ {
+    since: Option<i64>,
+}
+
+async fn events(State(app): S, Query(q): Query<EventsQ>) -> R {
+    let c = app.db.lock().unwrap();
+    if let Some(since) = q.since {
+        // Counts for the "since you were here" line; SQL counts, so a long absence is never truncated.
+        let mut st = c.prepare("SELECT kind, count(*) FROM events WHERE ts>=?1 GROUP BY kind").map_err(err)?;
+        let counts: serde_json::Map<String, Value> = st
+            .query_map([since], |r| Ok((r.get::<_, String>(0)?, json!(r.get::<_, i64>(1)?))))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        return Ok(Json(json!({"since": since, "counts": counts})));
+    }
+    let mut st = c.prepare("SELECT id,ts,job_id,kind,message FROM events ORDER BY id DESC LIMIT 200").map_err(err)?;
+    let rows: Vec<Value> = st
+        .query_map([], |r| Ok(json!({"id": r.get::<_, i64>(0)?, "ts": r.get::<_, i64>(1)?, "job_id": r.get::<_, Option<i64>>(2)?, "kind": r.get::<_, String>(3)?, "message": r.get::<_, String>(4)?})))
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
+    Ok(Json(json!(rows)))
+}
+
+fn file_name(name: &str) -> Result<&str, (StatusCode, String)> {
+    ["goals", "memory"].into_iter().find(|n| *n == name).ok_or((StatusCode::NOT_FOUND, "unknown file".into()))
+}
+
+async fn get_file(State(app): S, Path(name): Path<String>) -> R {
+    let name = file_name(&name)?;
+    Ok(Json(json!({"text": app.file(name), "path": app.file_path(name)})))
+}
+
+#[derive(Deserialize)]
+struct FileBody {
+    text: String,
+}
+
+async fn put_file(State(app): S, Path(name): Path<String>, Json(b): Json<FileBody>) -> R {
+    let name = file_name(&name)?;
+    if b.text.len() > 200_000 {
+        return Err(bad("file too large (200 KB max)"));
+    }
+    // Write to a temp file then rename, so a crash never leaves a half-written file.
+    let tmp = app.data.join(format!("{name}.md.tmp"));
+    std::fs::write(&tmp, &b.text).map_err(err)?;
+    std::fs::rename(&tmp, app.file_path(name)).map_err(err)?;
+    db::event(&app.db.lock().unwrap(), None, "files", &format!("{name}.md updated"));
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, (StatusCode, String)> {
+    tokio::task::spawn_blocking(f).await.map_err(err)?.map_err(|e| (StatusCode::BAD_GATEWAY, e))
+}
+
+async fn connections(State(_app): S) -> R {
+    Ok(Json(blocking(connectors::connections).await?))
+}
+
+async fn link(State(app): S, Path(toolkit): Path<String>) -> R {
+    let t = toolkit.clone();
+    let url = blocking(move || connectors::link(&t)).await?;
+    db::event(&app.db.lock().unwrap(), None, "connections", &format!("link started for {toolkit}"));
+    Ok(Json(json!({"redirect_url": url})))
+}
+
+async fn list_actions(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    Ok(Json(json!(actions::list(&c, "1 ORDER BY id DESC LIMIT 200", []).map_err(err)?)))
+}
+
+#[derive(Deserialize)]
+struct NewAction {
+    platform: String,
+    text: String,
+    run_at: i64,
+    title: Option<String>,
+    subreddit: Option<String>,
+    job_id: Option<i64>,
+    creative_job_id: Option<i64>,
+    #[serde(default)]
+    deliverable_id: Option<i64>,
+}
+
+/// Trust boundary for outside writes: everything an approved post will send is checked here.
+fn validate_action(a: &NewAction, now: i64) -> Result<(), String> {
+    let text = a.text.trim();
+    let max = match a.platform.as_str() {
+        "x" => 280,
+        "linkedin" => 3000,
+        "reddit" => 40_000,
+        _ => return Err("platform must be linkedin, x or reddit".into()),
+    };
+    if text.is_empty() || text.chars().count() > max {
+        return Err(format!("text must be 1..{max} characters for {}", a.platform));
+    }
+    if a.platform == "reddit" {
+        let sub = a.subreddit.as_deref().unwrap_or("");
+        if !(3..=21).contains(&sub.len()) || !sub.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+            return Err("subreddit must be 3-21 letters, digits or _ (without r/)".into());
+        }
+        if !(1..=300).contains(&a.title.as_deref().unwrap_or("").trim().chars().count()) {
+            return Err("reddit title must be 1..300 characters".into());
+        }
+    }
+    if a.run_at < now - 60 || a.run_at > now + 365 * 86400 {
+        return Err("run_at must be now or within the next year".into());
+    }
+    Ok(())
+}
+
+async fn create_action(State(app): S, Json(b): Json<NewAction>) -> R {
+    let now = db::now();
+    validate_action(&b, now).map_err(|e| bad(&e))?;
+    let toolkit = if b.platform == "x" { "twitter" } else { b.platform.as_str() }.to_string();
+    let conns = blocking(connectors::connections).await?;
+    if conns[&toolkit]["connected"] != true {
+        return Err(bad(&format!("connect {toolkit} first (Settings → Accounts)")));
+    }
+    if let Some(cj) = b.creative_job_id {
+        if b.platform != "linkedin" || !actions::creative_path(&app.data, cj).exists() {
+            return Err(bad("an image can only be attached to a LinkedIn post, and the creative must exist"));
+        }
+    }
+    let c = app.db.lock().unwrap();
+    if let Some(d) = b.deliverable_id {
+        let Some((path, mime, _)) = crate::studio::deliverable(&c, &app.data, d) else { return Err(bad("that studio file doesn't exist")) };
+        if mime.starts_with("video/") {
+            return Err(bad("video posting isn't supported yet: download the video and post it yourself"));
+        }
+        if b.platform != "linkedin" || !mime.starts_with("image/") || !path.exists() || b.creative_job_id.is_some() {
+            return Err(bad("one image can be attached, to a LinkedIn post only"));
+        }
+    }
+    c.execute(
+        "INSERT INTO actions(job_id,platform,text,title,subreddit,run_at,created_at,creative_job_id,deliverable_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![b.job_id, b.platform, b.text.trim(), b.title.map(|t| t.trim().to_string()), b.subreddit, b.run_at.max(now), now, b.creative_job_id, b.deliverable_id],
+    )
+    .map_err(err)?;
+    let id = c.last_insert_rowid();
+    db::event(&c, None, "action_approved", &format!("post #{id} to {} approved for {}", b.platform, sched::fmt_ts(b.run_at.max(now))));
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"id": id})))
+}
+
+async fn cancel_action(State(app): S, Path(id): Path<i64>) -> R {
+    let c = app.db.lock().unwrap();
+    if c.execute("UPDATE actions SET state='cancelled' WHERE id=?1 AND state='scheduled'", [id]).map_err(err)? == 0 {
+        return Err(bad("only scheduled posts can be cancelled"));
+    }
+    db::event(&c, None, "action_cancelled", &format!("post #{id} cancelled"));
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+/// The author checked the platform for an unknown or missed post; it leaves Needs you.
+async fn resolve_action(State(app): S, Path(id): Path<i64>) -> R {
+    let c = app.db.lock().unwrap();
+    if c.execute("UPDATE actions SET state='resolved' WHERE id=?1 AND state IN ('unknown','missed')", [id]).map_err(err)? == 0 {
+        return Err(bad("only unknown or missed posts can be marked resolved"));
+    }
+    db::event(&c, None, "action_resolved", &format!("post #{id} marked resolved"));
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+const OPP_STATUS: &[&str] = &["new", "validating", "validated", "dropped"];
+
+async fn list_opps(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    let mut st = c.prepare("SELECT id,job_id,title,status,notes,created_at,updated_at FROM opportunities ORDER BY updated_at DESC").map_err(err)?;
+    let rows: Vec<Value> = st
+        .query_map([], |r| {
+            Ok(json!({"id": r.get::<_, i64>(0)?, "job_id": r.get::<_, Option<i64>>(1)?, "title": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?, "notes": r.get::<_, String>(4)?, "created_at": r.get::<_, i64>(5)?, "updated_at": r.get::<_, i64>(6)?}))
+        })
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
+    Ok(Json(json!(rows)))
+}
+
+#[derive(Deserialize)]
+struct NewOpp {
+    title: String,
+    job_id: Option<i64>,
+    notes: Option<String>,
+}
+
+async fn create_opp(State(app): S, Json(b): Json<NewOpp>) -> R {
+    let title = b.title.trim();
+    if title.is_empty() || title.len() > 300 {
+        return Err(bad("title must be 1..300 characters"));
+    }
+    let c = app.db.lock().unwrap();
+    let now = db::now();
+    c.execute("INSERT INTO opportunities(job_id,title,notes,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)", params![b.job_id, title, b.notes.unwrap_or_default(), now])
+        .map_err(err)?;
+    let id = c.last_insert_rowid();
+    db::event(&c, b.job_id, "opportunity", &format!("tracking: {title}"));
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"id": id})))
+}
+
+#[derive(Deserialize)]
+struct OppUpdate {
+    status: Option<String>,
+    notes: Option<String>,
+}
+
+async fn update_opp(State(app): S, Path(id): Path<i64>, Json(b): Json<OppUpdate>) -> R {
+    if b.status.as_deref().is_some_and(|s| !OPP_STATUS.contains(&s)) {
+        return Err(bad("status must be new, validating, validated or dropped"));
+    }
+    let c = app.db.lock().unwrap();
+    let n = c
+        .execute(
+            "UPDATE opportunities SET status=coalesce(?1,status), notes=coalesce(?2,notes), updated_at=?3 WHERE id=?4",
+            params![b.status, b.notes.map(|n| n.chars().take(10_000).collect::<String>()), db::now(), id],
+        )
+        .map_err(err)?;
+    if n == 0 {
+        return Err((StatusCode::NOT_FOUND, "no such opportunity".into()));
+    }
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn list_threads(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    let mut st = c
+        .prepare("SELECT t.id, t.title, t.created_at, (SELECT max(created_at) FROM jobs WHERE thread_id=t.id) FROM threads t ORDER BY coalesce((SELECT max(created_at) FROM jobs WHERE thread_id=t.id), t.created_at) DESC, t.id DESC")
+        .map_err(err)?;
+    let rows: Vec<Value> = st
+        .query_map([], |r| Ok(json!({"id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "created_at": r.get::<_, i64>(2)?, "last": r.get::<_, Option<i64>>(3)?})))
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
+    Ok(Json(json!(rows)))
+}
+
+#[derive(Deserialize)]
+struct NewThread {
+    title: Option<String>,
+}
+
+async fn create_thread(State(app): S, Json(b): Json<NewThread>) -> R {
+    let title: String = b.title.unwrap_or_default().trim().chars().take(120).collect();
+    let c = app.db.lock().unwrap();
+    c.execute("INSERT INTO threads(title,created_at) VALUES(?1,?2)", params![if title.is_empty() { "New chat".to_string() } else { title }, db::now()]).map_err(err)?;
+    let id = c.last_insert_rowid();
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"id": id})))
+}
+
+async fn thread(State(app): S, Path(id): Path<i64>) -> R {
+    let c = app.db.lock().unwrap();
+    let title: String = c.query_row("SELECT title FROM threads WHERE id=?1", [id], |r| r.get(0)).map_err(|_| (StatusCode::NOT_FOUND, "no such thread".to_string()))?;
+    let messages = db::jobs_where(&c, "thread_id=?1 ORDER BY id", [id]).map_err(err)?;
+    let mut st = c.prepare("SELECT id,job_id,kind,payload,state,result_job_id,error FROM proposals WHERE thread_id=?1 ORDER BY id").map_err(err)?;
+    let proposals: Vec<Value> = st
+        .query_map([id], |r| {
+            Ok(json!({"id": r.get::<_, i64>(0)?, "job_id": r.get::<_, i64>(1)?, "kind": r.get::<_, String>(2)?,
+                "payload": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
+                "state": r.get::<_, String>(4)?, "result_job_id": r.get::<_, Option<i64>>(5)?, "error": r.get::<_, Option<String>>(6)?}))
+        })
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
+    let running = app.running.lock().unwrap().as_ref().map(|(j, _)| *j);
+    let deliverables = crate::studio::list(&c, "job_id IN (SELECT id FROM jobs WHERE thread_id=?1)", [id]);
+    Ok(Json(json!({"id": id, "title": title, "messages": messages, "proposals": proposals, "running": running, "deliverables": deliverables})))
+}
+
+#[derive(Deserialize)]
+struct ChatMessage {
+    text: String,
+}
+
+async fn send_message(State(app): S, Path(id): Path<i64>, Json(b): Json<ChatMessage>) -> R {
+    let text = b.text.trim();
+    if text.is_empty() || text.chars().count() > 10_000 {
+        return Err(bad("message must be 1..10000 characters"));
+    }
+    let c = app.db.lock().unwrap();
+    let title: String = c.query_row("SELECT title FROM threads WHERE id=?1", [id], |r| r.get(0)).map_err(|_| (StatusCode::NOT_FOUND, "no such thread".to_string()))?;
+    if title == "New chat" {
+        let _ = c.execute("UPDATE threads SET title=?1 WHERE id=?2", params![text.chars().take(60).collect::<String>(), id]);
+    }
+    let jid = db::add_thread_job(&c, id, "chat", &text.chars().take(80).collect::<String>(), text, 0).map_err(err)?;
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"job_id": jid})))
+}
+
+fn short(s: &str) -> String {
+    s.chars().take(70).collect()
+}
+
+/// The author's click: the only way a proposal turns into work.
+/// Optional JSON body; an empty body means "no body" (the dashboard always sends a JSON content type).
+fn opt_body(b: &Bytes) -> Result<Option<Value>, (StatusCode, String)> {
+    if b.iter().all(|c| c.is_ascii_whitespace()) { Ok(None) } else { serde_json::from_slice(b).map(Some).map_err(|e| bad(&e.to_string())) }
+}
+
+async fn accept(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
+    let edited = opt_body(&body)?.and_then(|v| v.get("payload").cloned());
+    let (thread, kind, payload, from_job) = {
+        let c = app.db.lock().unwrap();
+        let row: (i64, String, String, i64) = c
+            .query_row("SELECT thread_id, kind, payload, job_id FROM proposals WHERE id=?1 AND state='pending'", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|_| bad("proposal is not pending"))?;
+        // An edit is re-checked with the assistant's own schema and caps; posts are edited in the Schedule form instead.
+        let payload = match &edited {
+            Some(_) if row.1 == "post" || row.1 == "read" => return Err(bad(&format!("{} proposals cannot be edited here", row.1))),
+            Some(p) => chat::validate(&row.1, p).map_err(|e| bad(&e))?,
+            None => serde_json::from_str::<Value>(&row.2).unwrap_or(Value::Null),
+        };
+        // Claim first so a double click can't run it twice; store exactly what the author approved.
+        if c.execute("UPDATE proposals SET state='accepted', payload=?2 WHERE id=?1 AND state='pending'", params![id, payload.to_string()]).map_err(err)? != 1 {
+            return Err(bad("proposal is not pending"));
+        }
+        (row.0, row.1, payload, row.3)
+    };
+    let s = |k: &str| payload[k].as_str().unwrap_or("").to_string();
+    let result: Result<Option<i64>, String> = match kind.as_str() {
+        "research" => {
+            let q = s("query");
+            let c = app.db.lock().unwrap();
+            db::add_thread_job(&c, thread, "task", &format!("Research: {}", short(&q)), &q, 1).map(Some).map_err(|e| e.to_string())
+        }
+        "creative" => {
+            let b = s("brief");
+            let c = app.db.lock().unwrap();
+            db::add_thread_job(&c, thread, "creative", &format!("Creative: {}", short(&b)), &b, 1).map(Some).map_err(|e| e.to_string())
+        }
+        "studio" => {
+            let b = s("brief");
+            let c = app.db.lock().unwrap();
+            // The files and the model/effort pick of the message that led to this card go to the
+            // studio job (spec v4.6 §3): the composer picker applies to studio on both engines.
+            let from = db::get_job(&c, from_job).ok().flatten();
+            let atts = from.as_ref().and_then(|j| j.attachments.clone());
+            db::add_thread_job(&c, thread, "studio", &format!("Studio: {}", short(&b)), &b, 1)
+                .inspect(|jid| {
+                    copy_attachments(&app.data, from_job, *jid, atts.as_deref());
+                    if let Some(j) = &from {
+                        let _ = c.execute("UPDATE jobs SET attachments=?1, model=?2, effort=?3 WHERE id=?4", params![atts, j.model, j.effort, jid]);
+                    } else {
+                        let _ = c.execute("UPDATE jobs SET attachments=?1 WHERE id=?2", params![atts, jid]);
+                    }
+                })
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+        "memory" => {
+            let text = s("text");
+            let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let new = chat::append_memory(&app.file("memory"), &text, thread, &date);
+            let tmp = app.data.join("memory.md.tmp");
+            std::fs::write(&tmp, new).and_then(|_| std::fs::rename(&tmp, app.file_path("memory"))).map(|_| None).map_err(|e| e.to_string())
+        }
+        "read" => {
+            let slug = s("slug");
+            let args = payload["args"].clone();
+            let permitted = connectors::read_permitted(&app.db.lock().unwrap(), &slug);
+            match permitted {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    let sl = slug.clone();
+                    let out = blocking(move || connectors::run_permitted_read(&sl, &args)).await.map_err(|(_, e)| e);
+                    out.and_then(|data| {
+                        let text = data.to_string().chars().take(6000).collect::<String>();
+                        let c = app.db.lock().unwrap();
+                        let jid = db::add_thread_job(&c, thread, "read", &format!("Read: {slug}"), &payload.to_string(), 1).map_err(|e| e.to_string())?;
+                        // Recorded as a finished message, never queued.
+                        c.execute("UPDATE jobs SET state='succeeded', output=?1, started_at=?2, finished_at=?2 WHERE id=?3", params![text, db::now(), jid]).map_err(|e| e.to_string())?;
+                        Ok(Some(jid))
+                    })
+                }
+            }
+        }
+        "post" => Ok(None), // the dashboard opens the Schedule form; validate_action approves the exact text
+        _ => Err("unknown proposal kind".into()),
+    };
+    let c = app.db.lock().unwrap();
+    let out = match &result {
+        Ok(jid) => {
+            let _ = c.execute("UPDATE proposals SET result_job_id=?1 WHERE id=?2", params![jid, id]);
+            db::event(&c, *jid, "proposal_accepted", &format!("{kind} (chat #{thread})"));
+            Ok(Json(json!({"ok": true, "result_job_id": jid, "payload": payload})))
+        }
+        Err(e) => {
+            let _ = c.execute("UPDATE proposals SET state='failed', error=?1 WHERE id=?2", params![e, id]);
+            Err(bad(e))
+        }
+    };
+    drop(c);
+    app.notify();
+    out
+}
+
+async fn dismiss(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
+    let reason: Option<String> = opt_body(&body)?.and_then(|v| v["reason"].as_str().map(|r| r.trim().chars().take(300).collect())).filter(|r: &String| !r.is_empty());
+    let c = app.db.lock().unwrap();
+    if c.execute("UPDATE proposals SET state='dismissed', reason=?2 WHERE id=?1 AND state='pending'", params![id, reason]).map_err(err)? == 0 {
+        return Err(bad("proposal is not pending"));
+    }
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn list_tools(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    let mut st = c.prepare("SELECT slug,toolkit,name,description,tags,perm FROM tools ORDER BY toolkit, slug").map_err(err)?;
+    let rows: Vec<Value> = st
+        .query_map([], |r| {
+            let tags: Value = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Value::Null);
+            let read_only = tags.as_array().is_some_and(|a| a.iter().any(|t| t == "readOnlyHint"));
+            Ok(json!({"slug": r.get::<_, String>(0)?, "toolkit": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "description": r.get::<_, String>(3)?, "read_only": read_only, "perm": r.get::<_, String>(5)?}))
+        })
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
+    Ok(Json(json!(rows)))
+}
+
+async fn refresh_tools(State(app): S) -> R {
+    let lists = blocking(|| {
+        let conns = connectors::connections()?;
+        let mut out = vec![];
+        for (tk, v) in conns.as_object().cloned().unwrap_or_default() {
+            if v["connected"] == true {
+                out.push((tk.clone(), connectors::tools_list(&tk)?));
+            }
+        }
+        Ok(out)
+    })
+    .await?;
+    let c = app.db.lock().unwrap();
+    let mut n = 0;
+    for (tk, tools) in lists {
+        for t in tools {
+            let Some(slug) = t["slug"].as_str() else { continue };
+            // Existing permissions are kept; new actions start blocked.
+            let _ = c.execute(
+                "INSERT INTO tools(slug,toolkit,name,description,tags,updated_at) VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(slug) DO UPDATE SET name=?3, description=?4, tags=?5, updated_at=?6,
+                 perm=CASE WHEN ?5 LIKE '%\"readOnlyHint\"%' THEN perm ELSE 'blocked' END",
+                params![slug, tk, t["name"].as_str().unwrap_or(slug), t["description"].as_str().unwrap_or(""), t["tags"].to_string(), db::now()],
+            );
+            n += 1;
+        }
+    }
+    db::event(&c, None, "tools", &format!("refreshed {n} actions"));
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"count": n})))
+}
+
+#[derive(Deserialize)]
+struct Perm {
+    perm: String,
+}
+
+async fn set_tool(State(app): S, Path(slug): Path<String>, Json(b): Json<Perm>) -> R {
+    let c = app.db.lock().unwrap();
+    let tags: String = c.query_row("SELECT tags FROM tools WHERE slug=?1", [&slug], |r| r.get(0)).map_err(|_| (StatusCode::NOT_FOUND, "unknown action; refresh first".to_string()))?;
+    match b.perm.as_str() {
+        "blocked" => {}
+        // Enforced here: only actions Composio marks read-only can ever be allowed.
+        "allowed" if tags.contains("\"readOnlyHint\"") && !connectors::POST.contains(&slug.as_str()) => {}
+        "allowed" => return Err(bad("only read-only actions can be allowed")),
+        _ => return Err(bad("perm must be blocked or allowed")),
+    }
+    c.execute("UPDATE tools SET perm=?1 WHERE slug=?2", params![b.perm, slug]).map_err(err)?;
+    db::event(&c, None, "tools", &format!("{slug} set to {}", b.perm));
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+/// The models the chat can use, discovered from Claude Code and OpenCode (cached 10 minutes; `?refresh=1` probes again).
+async fn list_models(State(app): S, Query(q): Query<HashMap<String, String>>) -> R {
+    let cat = app.catalog(q.contains_key("refresh")).await;
+    Ok(Json(json!(cat)))
+}
+
+/// Stores one file for a chat message: `?name=` is only a label; the type comes from the bytes.
+async fn upload(State(app): S, Query(q): Query<HashMap<String, String>>, body: Bytes) -> R {
+    let (id, a) = uploads::save(&app.data, q.get("name").map(String::as_str).unwrap_or("file"), &body).map_err(|e| bad(&e))?;
+    Ok(Json(json!({"id": id, "name": a.name, "kind": a.kind, "mime": a.mime, "size": a.size})))
+}
+
+/// A sent attachment, for the thread. Outside /api because <img>/<video> can't send X-POS;
+/// images and videos display inline (spec v4.7).
+async fn attachment(State(app): S, Path((job, n)): Path<(i64, usize)>) -> Response {
+    let Some(j) = db::get_job(&app.db.lock().unwrap(), job).ok().flatten() else { return StatusCode::NOT_FOUND.into_response() };
+    let atts: Vec<uploads::Attachment> = j.attachments.as_deref().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+    let Some(a) = atts.get(n) else { return StatusCode::NOT_FOUND.into_response() };
+    match std::fs::read(app.data.join("jobs").join(job.to_string()).join("attachments").join(&a.file)) {
+        Ok(bytes) if a.kind == "image" || a.kind == "video" => ([(header::CONTENT_TYPE, a.mime.clone())], bytes).into_response(),
+        Ok(bytes) => ([(header::CONTENT_TYPE, a.mime.clone()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", a.name.replace('"', "")))], bytes).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Copies a job's attachment files to another job (studio reruns and cards keep their input files).
+fn copy_attachments(data: &std::path::Path, from: i64, to: i64, atts: Option<&str>) {
+    let list: Vec<uploads::Attachment> = atts.and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+    let (src, dst) = (data.join("jobs").join(from.to_string()).join("attachments"), data.join("jobs").join(to.to_string()).join("attachments"));
+    if !list.is_empty() && std::fs::create_dir_all(&dst).is_ok() {
+        for a in list {
+            let _ = std::fs::copy(src.join(&a.file), dst.join(&a.file));
+        }
+    }
+}
+
+/// A studio file. Outside /api because <img> and <video> can't send X-POS; Host is still checked.
+/// Only images and video show inline (with range requests); everything else downloads, sandboxed and unsniffed.
+async fn deliverable(State(app): S, Path(id): Path<i64>, req: Request) -> Response {
+    let Some((path, mime, name)) = crate::studio::deliverable(&app.db.lock().unwrap(), &app.data, id) else { return StatusCode::NOT_FOUND.into_response() };
+    if mime.starts_with("image/") || mime.starts_with("video/") {
+        // Stored as <id>.<ext> from the file's magic bytes, so ServeFile's type guess matches `mime`.
+        return match tower::ServiceExt::oneshot(ServeFile::new(&path), req).await {
+            Ok(r) => r.into_response(),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", name.replace(['"', '\\', '\n', '\r'], ""))),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// `<job id>.png` for a finished creative. Outside /api because <img> can't send X-POS; Host is still checked.
+async fn creative(State(app): S, Path(file): Path<String>) -> Response {
+    let Some(id) = file.strip_suffix(".png").and_then(|i| i.parse::<i64>().ok()) else { return StatusCode::NOT_FOUND.into_response() };
+    let is_creative = db::get_job(&app.db.lock().unwrap(), id).ok().flatten().is_some_and(|j| j.kind == "creative");
+    match std::fs::read(actions::creative_path(&app.data, id)) {
+        Ok(bytes) if is_creative => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Every known setting is editable through the API; the claude and composio paths are env-only.
+fn editable(k: &str) -> bool {
+    db::SETTINGS.iter().any(|(n, _)| *n == k)
+}
+
+async fn get_settings(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    let m: HashMap<&str, String> = db::SETTINGS.iter().map(|(k, _)| (*k, db::setting(&c, k))).collect();
+    Ok(Json(json!(m)))
+}
+
+async fn put_settings(State(app): S, Json(b): Json<HashMap<String, String>>) -> R {
+    let ranges = [("weekly_threshold", 0, 100), ("daily_auto_budget", 0, 100), ("inbox_cap", 1, 100), ("brief_hour", 0, 23), ("post_late_hours", 0, 72), ("studio_timeout", 15, 240)];
+    for (k, v) in &b {
+        if !editable(k) {
+            return Err(bad(&format!("unknown setting {k}")));
+        }
+        let range = ranges.iter().find(|(n, _, _)| n == k).map(|(_, lo, hi)| (*lo, *hi)).or(k.starts_with("every.").then_some((0, 365)));
+        if k == "model" {
+            let m = v.trim();
+            if m.contains('/') {
+                // An OpenCode id only exists in the discovered catalog (spec v4.5).
+                let cat = app.catalog(false).await;
+                crate::models::check(Some(&cat), m, None).map_err(|e| bad(&e))?;
+            } else if !crate::valid_model(m) {
+                return Err(bad("model must be a model name like sonnet, opus or claude-sonnet-5-5, or an OpenCode provider/model"));
+            }
+        }
+        if let Some((lo, hi)) = range {
+            match v.trim().parse::<i64>() {
+                Ok(n) if (lo..=hi).contains(&n) => {}
+                _ => return Err(bad(&format!("{k} must be a number from {lo} to {hi}"))),
+            }
+        } else if k == "projects_root" && !v.trim().is_empty() && !std::path::Path::new(v.trim()).is_dir() {
+            return Err(bad("projects_root must be an existing folder"));
+        }
+    }
+    let c = app.db.lock().unwrap();
+    for (k, v) in &b {
+        db::set_setting(&c, k, v.trim()).map_err(err)?;
+    }
+    db::event(&c, None, "settings", &format!("updated {}", b.keys().cloned().collect::<Vec<_>>().join(", ")));
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct Topic {
+    name: String,
+}
+
+async fn unpause(State(app): S, Json(b): Json<Topic>) -> R {
+    sched::unpause_topic(&app.db.lock().unwrap(), &b.name);
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn ws(State(app): S, up: WebSocketUpgrade) -> impl IntoResponse {
+    let mut rx = app.changed.subscribe();
+    up.on_upgrade(move |mut socket| async move {
+        loop {
+            match rx.recv().await {
+                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if socket.send(Message::Text(r#"{"type":"changed"}"#.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn req(host: &str, path: &str, hdr: Option<(&str, &str)>) -> Request {
+        let mut b = axum::http::Request::builder().uri(path).header("host", host);
+        if let Some((k, v)) = hdr {
+            b = b.header(k, v);
+        }
+        b.body(axum::body::Body::empty()).unwrap()
+    }
+    #[test]
+    fn retry_rules() {
+        assert!(can_retry("failed", "research") && can_retry("cancelled", "task"));
+        assert!(!can_retry("succeeded", "research"), "only failed or cancelled");
+        assert!(!can_retry("failed", "chat") && !can_retry("failed", "read"), "chat and reads are re-asked, not retried");
+    }
+
+    #[test]
+    fn action_validation() {
+        let a = |platform: &str, text: &str, sub: Option<&str>, title: Option<&str>, run_at: i64| NewAction {
+            platform: platform.into(), text: text.into(), run_at, title: title.map(String::from), subreddit: sub.map(String::from), job_id: None, creative_job_id: None, deliverable_id: None,
+        };
+        assert!(validate_action(&a("x", "hi", None, None, 100), 100).is_ok());
+        assert!(validate_action(&a("x", &"a".repeat(281), None, None, 100), 100).is_err());
+        assert!(validate_action(&a("mastodon", "hi", None, None, 100), 100).is_err());
+        assert!(validate_action(&a("reddit", "hi", Some("r/rust"), Some("T"), 100), 100).is_err());
+        assert!(validate_action(&a("reddit", "hi", Some("rust"), Some("T"), 100), 100).is_ok());
+        assert!(validate_action(&a("linkedin", "hi", None, None, 0), 1000).is_err(), "past run_at refused");
+    }
+
+    #[test]
+    fn guard_blocks_foreign_requests() {
+        assert_eq!(check(&req("127.0.0.1:7878", "/api/status", Some(("x-pos", "1")))), None);
+        assert_eq!(check(&req("evil.com:7878", "/api/status", Some(("x-pos", "1")))), Some("bad host"));
+        assert_eq!(check(&req("localhost:7878", "/api/status", None)), Some("missing X-POS header"));
+        assert_eq!(check(&req("localhost:7878", "/api/ws", Some(("origin", "http://evil.com")))), Some("bad origin"));
+        assert_eq!(check(&req("localhost:7878", "/api/ws", Some(("origin", "http://localhost:7878")))), None);
+        assert_eq!(check(&req("localhost:7878", "/", None)), None, "dashboard page itself needs no header");
+    }
+}
