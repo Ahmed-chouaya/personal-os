@@ -429,6 +429,33 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await call(app.baseUrl, `/views/${v.id}/delete`, 'POST')
   })
 
+  test('a run can be scheduled, listed, and cancelled', async ({ app, screen }) => {
+    const chief = (await call(app.baseUrl, '/agents')).find((a: { slug: string }) => a.slug === 'chief')
+    const r = await call(app.baseUrl, '/issues', 'POST', { title: 'Later brief', description: 'Plan tomorrow.', assignee: chief.id })
+    await until(async () => (await call(app.baseUrl, `/issues/${r.id}`)).runs.some((j: { state: string }) => j.state === 'succeeded'), 'the first run')
+    const wake = Math.floor(Date.now() / 1000) + 300
+    const s = await call(app.baseUrl, `/issues/${r.id}/run`, 'POST', { wake_at: wake })
+    const d = await call(app.baseUrl, `/issues/${r.id}`)
+    expect(d.issue.scheduled_for).toBe(wake)
+    expect(d.issue.scheduled_job_id).toBe(s.job_id)
+    expect(d.runs.find((j: { id: number }) => j.id === s.job_id).not_before).toBe(wake)
+    // A past time is refused before anything is queued.
+    const bad = await fetch(`${app.baseUrl}/api/issues/${r.id}/run`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ wake_at: Math.floor(Date.now() / 1000) - 10 }) })
+    expect(bad.status).toBe(400)
+    const after = await call(app.baseUrl, `/issues/${r.id}`)
+    expect(after.issue.scheduled_job_id).toBe(s.job_id)
+    // Jobs shows it as Scheduled, not Queued.
+    await app.open('/#/jobs')
+    await expect(screen.getByText(/^Scheduled/).first()).toBeVisible()
+    await app.open(`/#/work/${r.id}`)
+    await expect(screen.getByText(/Scheduled for/)).toBeVisible()
+    await screen.getByRole('button', { name: 'Cancel' }).first().tap()
+    await until(async () => (await call(app.baseUrl, `/jobs/${s.job_id}`)).state === 'cancelled', 'the scheduled run to cancel')
+    const done = await call(app.baseUrl, `/issues/${r.id}`)
+    expect(done.issue.scheduled_for ?? null).toBeNull()
+    expect(done.issue.status).toBe('in_review')
+  })
+
   test('shortcuts rebind, refuse conflicts, and the old default dies', async ({ app, screen, browser }) => {
     // This suite is serial on one origin: start and end from the defaults.
     await app.open('/#/work')

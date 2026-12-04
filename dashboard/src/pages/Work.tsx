@@ -5,7 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
-import { api, ago, type Agent, type Comment, type Issue, type IssueCounts, type IssueDetail, type IssuePage, type IssueRow, type Job, type Label, type LogEvent, type Project, type SavedView, type ViewQuery } from '../api'
+import { api, ago, fmt, type Agent, type Comment, type Issue, type IssueCounts, type IssueDetail, type IssuePage, type IssueRow, type Job, type Label, type LogEvent, type Project, type SavedView, type ViewQuery } from '../api'
 import { Deliverables } from '../parts'
 import type { PageProps } from '../App'
 import { Column, GroupLabel, Header, ListItem } from '../shell'
@@ -260,6 +260,8 @@ function IssueView({ id, tick, runSteps, agents, projects, labels, nav }: { id: 
   const [err, setErr] = useState<string | null>(null)
   const [text, setText] = useState('')
   const [files, setFiles] = useState<{ id?: string; name: string; status: 'uploading' | 'ready' | 'error'; error?: string }[]>([])
+  const [runLater, setRunLater] = useState(false)
+  const [wake, setWake] = useState('')
   const pick = useRef<HTMLInputElement>(null)
   const detail = d.data
   const issue = detail?.issue
@@ -280,6 +282,21 @@ function IssueView({ id, tick, runSteps, agents, projects, labels, nav }: { id: 
         setFiles(fs => fs.map(x => (x === row ? { ...x, status: 'error', error: String((e as Error).message) } : x)))
       }
     }
+  }
+  // Tomorrow 09:00 local, the sensible default for "run later".
+  const defaultWake = () => {
+    const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0)
+    const p = (n: number) => String(n).padStart(2, '0')
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T09:00`
+  }
+  const schedule = () => {
+    const t = Math.floor(new Date(wake).getTime() / 1000)
+    if (!Number.isFinite(t)) { setErr('Pick a date and time.'); return }
+    act(() => api(`/issues/${id}/run`, 'POST', { wake_at: t }).then(() => setRunLater(false)))
+  }
+  const cancelScheduled = () => {
+    if (issue?.scheduled_job_id == null) return
+    act(() => api(`/jobs/${issue.scheduled_job_id}/cancel`, 'POST'))
   }
   const comment = () => {
     if (!text.trim()) return
@@ -336,15 +353,23 @@ function IssueView({ id, tick, runSteps, agents, projects, labels, nav }: { id: 
       <div className="flex flex-wrap items-center gap-2">
         <Select value={issue.status} onValueChange={v => patch({ status: v })}><SelectTrigger className="h-8 w-36" aria-label="Status"><SelectValue /></SelectTrigger>
           <SelectContent>{Object.entries(STATUS).map(([k, [label]]) => <SelectItem key={k} value={k}>{label}</SelectItem>)}</SelectContent></Select>
-        <Select value={String(issue.assignee_agent ?? 'you')} onValueChange={v => patch({ assignee: v === 'you' ? null : Number(v) })}><SelectTrigger className="h-8 w-44" aria-label="Assignee"><SelectValue /></SelectTrigger>
+        <Select value={String(issue.assignee_agent ?? 'you')} onValueChange={v => patch({ assignee: v === 'you' ? null : Number(v) })} disabled={issue.scheduled_for != null}><SelectTrigger className="h-8 w-44" aria-label="Assignee"><SelectValue /></SelectTrigger>
           <SelectContent><SelectItem value="you">You</SelectItem>{agents.map(a => <SelectItem key={a.id} value={String(a.id)} disabled={a.available === false}>{a.name}{a.available === false ? ' (unavailable)' : ''}</SelectItem>)}</SelectContent></Select>
         <Select value={issue.priority} onValueChange={v => patch({ priority: v })}><SelectTrigger className="h-8 w-32" aria-label="Priority"><SelectValue /></SelectTrigger>
           <SelectContent>{PRIORITY.map(p => <SelectItem key={p} value={p}>{p}</SelectItem>)}</SelectContent></Select>
-        <Select value={issue.project_id === null ? 'none' : String(issue.project_id)} onValueChange={v => patch({ project_id: v === 'none' ? null : Number(v) })} disabled={running}>
+        <Select value={issue.project_id === null ? 'none' : String(issue.project_id)} onValueChange={v => patch({ project_id: v === 'none' ? null : Number(v) })} disabled={running || issue.scheduled_for != null}>
           <SelectTrigger className="h-8 w-44" aria-label="Project"><SelectValue /></SelectTrigger>
           <SelectContent><SelectItem value="none">No project</SelectItem>{projects.map(p => <SelectItem key={p.id} value={String(p.id)}>{p.name}</SelectItem>)}</SelectContent>
         </Select>
         {agent && issue.assignee_agent !== null && <Button size="sm" disabled={busy || running} onClick={() => act(() => api(`/issues/${id}/run`, 'POST'))}><Play className="size-4" />Run</Button>}
+        {issue.scheduled_for != null ? (
+          <span className="flex items-center gap-2 text-xs text-muted-foreground">Scheduled for {fmt(issue.scheduled_for)}<Button size="sm" variant="ghost" disabled={busy} onClick={cancelScheduled}>Cancel</Button></span>
+        ) : agent && issue.assignee_agent !== null ? (
+          <Button size="sm" variant="outline" disabled={busy || running} onClick={() => { setRunLater(v => !v); if (!wake) setWake(defaultWake()) }}>Run later…</Button>
+        ) : null}
+        {runLater && issue.scheduled_for == null && (
+          <span className="flex items-center gap-1.5"><Input type="datetime-local" aria-label="Run at" className="h-8 w-48" value={wake} onChange={e => setWake(e.target.value)} /><Button size="sm" disabled={busy} onClick={schedule}>Schedule</Button></span>
+        )}
         {issue.status === 'done' || issue.status === 'cancelled' ? null : null}
         <span className="flex-1" />
         {total > 0 && <span className="text-xs text-muted-foreground">${total.toFixed(2)} so far</span>}

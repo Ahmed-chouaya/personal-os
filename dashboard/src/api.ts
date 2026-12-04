@@ -39,6 +39,8 @@ export interface Job {
   /** v5: the issue and agent of an agent_run. */
   issue_id?: number | null
   agent_id?: number | null
+  /** v5 wakeups: a queued run does not start before this epoch second. */
+  not_before?: number | null
   failure_reason?: string | null
   steps?: { tool: string; detail: string }[]
   deliverables?: Deliverable[]
@@ -152,6 +154,9 @@ export interface Issue {
   project_id: number | null
   /** v5 projects: the opportunity this issue was promoted from. */
   opportunity_id: number | null
+  /** v5 wakeups: a queued run's due time and its job id, when it is in the future. */
+  scheduled_for?: number | null
+  scheduled_job_id?: number | null
 }
 
 /** v5 labels: a tag on issues. */

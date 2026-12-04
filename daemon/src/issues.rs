@@ -177,7 +177,7 @@ impl IssueFilter {
             }
         }
         if self.run {
-            c.push("EXISTS (SELECT 1 FROM jobs j WHERE j.issue_id=i.id AND j.kind='agent_run' AND j.state IN ('queued','running'))".into());
+            c.push("EXISTS (SELECT 1 FROM jobs j WHERE j.issue_id=i.id AND j.kind='agent_run' AND (j.state='running' OR (j.state='queued' AND (j.not_before IS NULL OR j.not_before <= unixepoch()))))".into());
         }
         if let Some(l) = self.label {
             c.push(format!("EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id=i.id AND il.label_id=?{})", args.len() + 1));
@@ -224,9 +224,29 @@ pub fn blocks_private(issue_private: bool, profile: &str) -> bool {
 }
 
 /// One queue entry per issue, and only for an issue an agent owns (spec §2.1).
+/// The allowed window for a wake time: at least a minute out, at most 90 days.
+pub fn valid_wake(now: i64, t: i64) -> bool {
+    t >= now + 60 && t <= now + 90 * 86_400
+}
+
+/// The issue fingerprint a scheduled run is approved against: title, description and the newest
+/// comment. A later edit fails the run closed (spec v5-wakeups §content).
+pub fn fingerprint(c: &Connection, issue: &db::Issue) -> String {
+    use sha2::{Digest, Sha256};
+    let newest: i64 = c.query_row("SELECT coalesce(max(id),0) FROM comments WHERE issue_id=?1", [issue.id], |r| r.get(0)).unwrap_or(0);
+    let mut h = Sha256::new();
+    h.update(issue.title.as_bytes());
+    h.update([0u8]);
+    h.update(issue.description.as_bytes());
+    h.update([0u8]);
+    h.update(newest.to_string().as_bytes());
+    format!("{:x}", h.finalize())
+}
+
 /// The one enqueue path (v5 §2.6). `agent` None means the issue's assignee; a mention names one.
-/// Every caller passes the current sandbox canary, so no path can forget it.
-pub fn enqueue_run_as(c: &Connection, issue_id: i64, source: &str, agent: Option<i64>, canary_ok: bool) -> Result<i64, String> {
+/// `wake_at` is the due time (None = now); it goes in the INSERT, because the worker's own
+/// connection would otherwise see the row and start it before a follow-up UPDATE.
+pub fn enqueue_run_as(c: &Connection, issue_id: i64, source: &str, agent: Option<i64>, canary_ok: bool, wake_at: Option<i64>) -> Result<i64, String> {
     let issue = db::get_issue(c, issue_id).map_err(|e| e.to_string())?.ok_or("no such issue")?;
     if issue.status == "done" || issue.status == "cancelled" {
         return Err("closed issues cannot run".into());
@@ -240,7 +260,13 @@ pub fn enqueue_run_as(c: &Connection, issue_id: i64, source: &str, agent: Option
         return Err("This issue holds private context; open a new issue for a tool agent".into());
     }
     if issue.run_state != "none" {
-        return Err("A run is already queued for this issue".into());
+        let scheduled: Option<i64> = c
+            .query_row("SELECT not_before FROM jobs WHERE issue_id=?1 AND kind='agent_run' AND state='queued' AND not_before IS NOT NULL AND not_before > unixepoch() ORDER BY id DESC LIMIT 1", [issue.id], |r| r.get(0))
+            .ok();
+        return Err(match scheduled {
+            Some(_) => "A run is scheduled for this issue; cancel it first".into(),
+            None => "A run is already queued for this issue".into(),
+        });
     }
     if agent.profile == "workspace" && !canary_ok {
         return Err("Agent unavailable: the sandbox check failed".into());
@@ -250,7 +276,8 @@ pub fn enqueue_run_as(c: &Connection, issue_id: i64, source: &str, agent: Option
     let since = now - 86_400;
     let per_issue = db::capped(c, "runs_per_issue_day", 1, 30, 6);
     let per_agent = db::capped(c, "runs_per_agent_day", 1, 200, 30);
-    let counted = "kind='agent_run' AND created_at > ?2 AND (state != 'cancelled' OR started_at IS NOT NULL)";
+    // A scheduled run is counted when created and again when it starts (started_at wins).
+    let counted = "kind='agent_run' AND coalesce(started_at, created_at) > ?2 AND (state != 'cancelled' OR started_at IS NOT NULL)";
     let n_issue: i64 = c.query_row(&format!("SELECT count(*) FROM jobs WHERE {counted} AND issue_id=?1"), params![issue.id, since], |r| r.get(0)).unwrap_or(0);
     if n_issue >= per_issue {
         return Err(format!("This issue has had {n_issue} runs in the last 24 hours (the limit is {per_issue}); raise it in Settings, General, or wait."));
@@ -259,21 +286,25 @@ pub fn enqueue_run_as(c: &Connection, issue_id: i64, source: &str, agent: Option
     if n_agent >= per_agent {
         return Err(format!("{} has had {n_agent} runs in the last 24 hours (the limit is {per_agent}); raise it in Settings, General, or wait.", agent.name));
     }
+    let fp = wake_at.map(|_| fingerprint(c, &issue));
     c.execute(
-        "INSERT INTO jobs(source,kind,title,prompt,priority,created_at,issue_id,agent_id,profile,private_context,model,effort,project_id)
-         VALUES(?1,'agent_run',?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11)",
-        params![source, format!("{} {}", issue.key, issue.title), issue.description, now, issue.id, agent.id, agent.profile, agent.private_context, agent.model, agent.effort, issue.project_id],
+        "INSERT INTO jobs(source,kind,title,prompt,priority,created_at,issue_id,agent_id,profile,private_context,model,effort,project_id,not_before,scheduled_fingerprint)
+         VALUES(?1,'agent_run',?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![source, format!("{} {}", issue.key, issue.title), issue.description, now, issue.id, agent.id, agent.profile, agent.private_context, agent.model, agent.effort, issue.project_id, wake_at, fp],
     )
     .map_err(|e| e.to_string())?;
     let id = c.last_insert_rowid();
-    db::event(c, Some(id), "queued", &format!("{source} agent_run: {} ({})", issue.key, agent.name));
-    db::issue_event(c, issue.id, Some(id), "queued", &format!("run queued for {}", agent.name));
+    db::event(c, Some(id), if wake_at.is_some() { "scheduled" } else { "queued" }, &format!("{source} agent_run: {} ({})", issue.key, agent.name));
+    db::issue_event(c, issue.id, Some(id), if wake_at.is_some() { "scheduled" } else { "queued" }, &match wake_at {
+        Some(t) => format!("run scheduled for {t}"),
+        None => format!("run queued for {}", agent.name),
+    });
     Ok(id)
 }
 
 /// The assignee's run (every pre-mention caller).
 pub fn enqueue_run(c: &Connection, issue_id: i64, source: &str, canary_ok: bool) -> Result<i64, String> {
-    enqueue_run_as(c, issue_id, source, None, canary_ok)
+    enqueue_run_as(c, issue_id, source, None, canary_ok, None)
 }
 
 /// Agent slugs mentioned at the start of a line, outside fenced code. A mention is `@` + a valid
@@ -638,6 +669,32 @@ mod tests {
     }
 
     #[test]
+    fn a_run_can_be_scheduled_and_its_brief_fingerprint_is_fixed() {
+        let (c, issue, agent) = seed();
+        c.execute("UPDATE issues SET assignee_agent=?1 WHERE id=?2", params![agent, issue]).unwrap();
+        let now = db::now();
+        assert!(!valid_wake(now, now + 59) && valid_wake(now, now + 60) && valid_wake(now, now + 90 * 86_400) && !valid_wake(now, now + 90 * 86_400 + 1));
+        let wake = now + 3600;
+        let id = enqueue_run_as(&c, issue, "user", None, true, Some(wake)).unwrap();
+        let job = db::get_job(&c, id).unwrap().unwrap();
+        assert_eq!(job.not_before, Some(wake));
+        assert!(job.scheduled_fingerprint.is_some());
+        // The fingerprint follows the issue text and comments.
+        let iss = db::get_issue(&c, issue).unwrap().unwrap();
+        let before = fingerprint(&c, &iss);
+        c.execute("INSERT INTO comments(issue_id,body,created_at) VALUES(?1,'new ask',?2)", params![issue, now]).unwrap();
+        let iss2 = db::get_issue(&c, issue).unwrap().unwrap();
+        assert_ne!(before, fingerprint(&c, &iss2));
+        // The issue payload shows the schedule and its job.
+        assert_eq!((iss2.scheduled_for, iss2.scheduled_job_id), (Some(wake), Some(id)));
+        // Caps count it at scheduling; a second schedule is refused by the one-entry rule.
+        assert!(enqueue_run(&c, issue, "user", true).unwrap_err().contains("scheduled"));
+        // Cancelling the queued job leaves the issue as it was (no prev_status was written).
+        c.execute("UPDATE jobs SET state='cancelled', finished_at=?1 WHERE id=?2", params![now, id]).unwrap();
+        assert_eq!(db::get_issue(&c, issue).unwrap().unwrap().status, "todo");
+    }
+
+    #[test]
     fn mentions_are_line_start_slugs_outside_code() {
         assert_eq!(mentions("@webby look into this"), vec!["webby"]);
         assert_eq!(mentions("please ask\n@webby to look"), vec!["webby"]);
@@ -690,7 +747,7 @@ mod tests {
     fn a_mention_runs_that_agent_without_changing_the_assignee() {
         let (c, issue, _) = seed();
         let web = db::agent_by_slug(&c, "studio").unwrap().unwrap(); // any agent works here
-        let id = enqueue_run_as(&c, issue, "mention", Some(web.id), true).unwrap();
+        let id = enqueue_run_as(&c, issue, "mention", Some(web.id), true, None).unwrap();
         let job = db::get_job(&c, id).unwrap().unwrap();
         assert_eq!(job.agent_id, Some(web.id));
         assert_eq!(db::get_issue(&c, issue).unwrap().unwrap().assignee_agent, None, "the assignee is unchanged");
@@ -703,7 +760,7 @@ mod tests {
         let (c, issue, _) = seed();
         let iss = db::get_issue(&c, issue).unwrap().unwrap();
         let web = db::agent_by_slug(&c, "studio").unwrap().unwrap();
-        let mut job = db::get_job(&c, enqueue_run_as(&c, issue, "mention", Some(web.id), true).unwrap()).unwrap().unwrap();
+        let mut job = db::get_job(&c, enqueue_run_as(&c, issue, "mention", Some(web.id), true, None).unwrap()).unwrap().unwrap();
         job.profile = Some("web".into());
         job.private_context = Some(0);
         let b = brief_for(&c, &iss, &web, &job, "", None, None, None);

@@ -164,6 +164,7 @@ pub const MIGRATIONS: &[(i64, Step, bool)] = &[
     (2, Step::Fn(v2), true),
     (3, Step::Fn(v3), false),
     (4, Step::Fn(v4), false),
+    (5, Step::Fn(v5), false),
 ];
 
 pub fn target_version() -> i64 {
@@ -222,6 +223,8 @@ fn v1(c: &Connection) -> rusqlite::Result<()> {
         ("comments", "source", "TEXT NOT NULL DEFAULT 'author'"),
         ("comments", "author_run_id", "INTEGER"),
         ("jobs", "autopilot_id", "INTEGER"),
+        ("jobs", "not_before", "INTEGER"),
+        ("jobs", "scheduled_fingerprint", "TEXT"),
         ("events", "issue_id", "INTEGER"),
         ("jobs", "project_id", "INTEGER"),
         ("issues", "project_id", "INTEGER"),
@@ -296,6 +299,13 @@ fn v3(c: &Connection) -> rusqlite::Result<()> {
     ] {
         add_column(c, table, column, decl)?;
     }
+    Ok(())
+}
+
+/// v5: a due-time lower bound and the brief fingerprint captured when a run is scheduled.
+fn v5(c: &Connection) -> rusqlite::Result<()> {
+    add_column(c, "jobs", "not_before", "INTEGER")?;
+    add_column(c, "jobs", "scheduled_fingerprint", "TEXT")?;
     Ok(())
 }
 
@@ -560,9 +570,13 @@ pub struct Job {
     pub autopilot_id: Option<i64>,
     /// v5 projects: the project this run works on, copied at enqueue.
     pub project_id: Option<i64>,
+    /// v5 wakeups: the run may not start before this epoch second (None = due now).
+    pub not_before: Option<i64>,
+    /// v5 wakeups: the issue fingerprint at scheduling time; a later edit fails the run closed.
+    pub scheduled_fingerprint: Option<String>,
 }
 
-pub const JOB_COLS: &str = "id,source,kind,topic,title,prompt,priority,state,created_at,started_at,finished_at,attempts,error,output,session_id,num_turns,cost_usd,score,score_reason,score_note,scored_at,thread_id,sent_prompt,dismissed_at,model,effort,attachments,issue_id,agent_id,profile,private_context,prev_status,failure_reason,autopilot_id,project_id";
+pub const JOB_COLS: &str = "id,source,kind,topic,title,prompt,priority,state,created_at,started_at,finished_at,attempts,error,output,session_id,num_turns,cost_usd,score,score_reason,score_note,scored_at,thread_id,sent_prompt,dismissed_at,model,effort,attachments,issue_id,agent_id,profile,private_context,prev_status,failure_reason,autopilot_id,project_id,not_before,scheduled_fingerprint";
 
 pub fn row_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     Ok(Job {
@@ -601,6 +615,8 @@ pub fn row_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
         failure_reason: r.get(32)?,
         autopilot_id: r.get(33)?,
         project_id: r.get(34)?,
+        not_before: r.get(35)?,
+        scheduled_fingerprint: r.get(36)?,
     })
 }
 
@@ -694,13 +710,18 @@ pub struct Issue {
     pub project_id: Option<i64>,
     /// v5 projects: the opportunity this issue was promoted from, when it was.
     pub opportunity_id: Option<i64>,
+    /// v5 wakeups: the queued run's due time, and its job (for Cancel), when it is in the future.
+    pub scheduled_for: Option<i64>,
+    pub scheduled_job_id: Option<i64>,
 }
 
 const ISSUE_SELECT: &str = "SELECT i.id, i.title, i.description, i.status, i.priority, i.assignee_agent, i.private, i.thread_id,
   i.created_at, i.updated_at,
   (SELECT state FROM jobs WHERE issue_id=i.id AND kind='agent_run' AND state IN ('queued','running') ORDER BY id DESC LIMIT 1),
   (SELECT id FROM jobs WHERE issue_id=i.id AND kind='agent_run' ORDER BY id DESC LIMIT 1),
-  i.project_id, i.opportunity_id";
+  i.project_id, i.opportunity_id,
+  (SELECT not_before FROM jobs WHERE issue_id=i.id AND kind='agent_run' AND state='queued' AND not_before IS NOT NULL AND not_before > unixepoch() ORDER BY id DESC LIMIT 1),
+  (SELECT id FROM jobs WHERE issue_id=i.id AND kind='agent_run' AND state='queued' AND not_before IS NOT NULL AND not_before > unixepoch() ORDER BY id DESC LIMIT 1)";
 
 pub fn row_issue(r: &rusqlite::Row) -> rusqlite::Result<Issue> {
     let id: i64 = r.get(0)?;
@@ -721,6 +742,8 @@ pub fn row_issue(r: &rusqlite::Row) -> rusqlite::Result<Issue> {
         last_run_id: r.get(11)?,
         project_id: r.get(12)?,
         opportunity_id: r.get(13)?,
+        scheduled_for: r.get(14)?,
+        scheduled_job_id: r.get(15)?,
     })
 }
 
@@ -754,7 +777,7 @@ pub fn issue_counts(c: &Connection, f: &crate::issues::IssueFilter) -> rusqlite:
         "SELECT count(*),
                 coalesce(sum(i.status NOT IN ('done','cancelled')),0),
                 coalesce(sum(i.status='in_review'),0),
-                coalesce(sum(EXISTS (SELECT 1 FROM jobs j WHERE j.issue_id=i.id AND j.kind='agent_run' AND j.state IN ('queued','running'))),0),
+                coalesce(sum(EXISTS (SELECT 1 FROM jobs j WHERE j.issue_id=i.id AND j.kind='agent_run' AND (j.state='running' OR (j.state='queued' AND (j.not_before IS NULL OR j.not_before <= unixepoch()))))),0),
                 coalesce(sum(i.assignee_agent IS NULL AND i.status NOT IN ('done','cancelled')),0)
          FROM issues i WHERE {cond}"
     );
@@ -957,6 +980,30 @@ mod tests {
             assert_eq!(n, 1, "{t} exists after v4");
         }
         assert!(!dir.join("backups").exists(), "v4 is additive: no backup");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v5_adds_the_wakeup_columns_to_a_v4_file_once() {
+        let dir = std::env::temp_dir().join(format!("posd-v5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("posd.db");
+        {
+            let c = open_owner(&p).unwrap();
+            c.execute_batch("ALTER TABLE jobs DROP COLUMN not_before; ALTER TABLE jobs DROP COLUMN scheduled_fingerprint; PRAGMA user_version=4;").unwrap();
+        }
+        let c = open_owner(&p).unwrap();
+        assert_eq!(schema_version(&c), (target_version(), target_version()));
+        for col in ["not_before", "scheduled_fingerprint"] {
+            let has: bool = c
+                .prepare("PRAGMA table_info(jobs)")
+                .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(1)).and_then(|x| x.collect::<Result<Vec<_>, _>>()))
+                .map(|cols| cols.iter().any(|x| x == col))
+                .unwrap_or(false);
+            assert!(has, "jobs.{col} after v5");
+        }
+        assert!(!dir.join("backups").exists(), "an additive step needs no backup");
         std::fs::remove_dir_all(&dir).ok();
     }
 

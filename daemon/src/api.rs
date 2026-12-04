@@ -382,7 +382,7 @@ async fn retry(State(app): S, Path(id): Path<i64>) -> R {
         let new = j.issue_id.ok_or_else(|| bad("this run has no issue"))?;
         // Retry the agent that ran, not whoever is assigned now (a mention may have run another).
         let can = app.canary.lock().unwrap().ok;
-        let job = issues::enqueue_run_as(&c, new, "user", Some(j.agent_id.unwrap_or(0)).filter(|a| *a > 0), can).map_err(conflict)?;
+        let job = issues::enqueue_run_as(&c, new, "user", Some(j.agent_id.unwrap_or(0)).filter(|a| *a > 0), can, None).map_err(conflict)?;
         db::event(&c, Some(job), "retry", &format!("run again from job #{id}"));
         drop(c);
         app.notify();
@@ -466,14 +466,24 @@ async fn cancel(State(app): S, Path(id): Path<i64>) -> R {
     let c = app.db.lock().unwrap();
     let job = db::get_job(&c, id).map_err(err)?.ok_or(bad("no such job"))?;
     let n = c
-        .execute("UPDATE jobs SET state='cancelled', finished_at=?1 WHERE id=?2 AND state='queued'", params![db::now(), id])
+        .execute("UPDATE jobs SET state='cancelled', finished_at=?1, not_before=NULL WHERE id=?2 AND state='queued'", params![db::now(), id])
         .map_err(err)?;
     if n == 0 {
+        // It may have started between the first look and this update.
+        let fresh = db::get_job(&c, id).map_err(err)?.ok_or(bad("no such job"))?;
+        if fresh.state == "running" {
+            return Err(conflict("this run has already started; stop it from the issue".into()));
+        }
         return Err(bad("job is not queued or running"));
     }
     crate::autopilots::revoke(&c, id);
     if job.source == "auto" {
         crate::autopilots::finished(&c, &job, false);
+    }
+    if let (Some(t), Some(issue)) = (job.not_before, job.issue_id) {
+        if t > db::now() {
+            db::issue_event(&c, issue, Some(id), "schedule_cancelled", "scheduled run cancelled");
+        }
     }
     db::event(&c, Some(id), "cancelled", "cancelled by user");
     drop(c);
@@ -1534,6 +1544,10 @@ async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
             }
             priority = p.to_string();
         }
+        // A pending schedule moves with an assignee/project change (or is explicitly cancelled).
+        let pending_wake: Option<i64> = c
+            .query_row("SELECT not_before FROM jobs WHERE issue_id=?1 AND kind='agent_run' AND state='queued' AND not_before IS NOT NULL AND not_before > unixepoch() ORDER BY id DESC LIMIT 1", [id], |r| r.get(0))
+            .ok();
         // Project: absent = unchanged, null = none, a number = that project.
         let (project_changed, new_project) = match v.get("project_id") {
             None => (false, issue.project_id),
@@ -1606,6 +1620,9 @@ async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
                 return Err(conflict("A run is active for this issue; wait for it or stop it first".into()));
             }
             let _ = c.execute("UPDATE jobs SET state='cancelled', error='issue closed', finished_at=?1 WHERE issue_id=?2 AND kind='agent_run' AND state='queued'", params![db::now(), id]);
+            if pending_wake.is_some() {
+                db::issue_event(&c, id, None, "schedule_cancelled", "scheduled run cancelled by closing the issue");
+            }
         }
         db::tx(&c, |c| {
             c.execute(
@@ -1625,11 +1642,19 @@ async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
         let mut job = None;
         let mut warning = None;
         // A change of agent or project cancels a queued run; restart it when an agent is assigned.
+        let moved = pending_wake.filter(|t| *t > db::now());
         if (assignee_differs || (project_changed && new_project != issue.project_id)) && new_assignee.is_some() && !closed(&status) {
-            match issues::enqueue_run(&c, id, "user", app.canary.lock().unwrap().ok) {
-                Ok(j) => job = Some(j),
+            match issues::enqueue_run_as(&c, id, "user", None, app.canary.lock().unwrap().ok, moved) {
+                Ok(j) => {
+                    job = Some(j);
+                    if moved.is_some() {
+                        db::issue_event(&c, id, Some(j), "scheduled", "scheduled run moved to the new agent or project");
+                    }
+                }
                 Err(e) => warning = Some(e),
             }
+        } else if moved.is_some() {
+            db::issue_event(&c, id, None, "schedule_cancelled", "scheduled run cancelled by the change");
         }
         (job, warning)
     };
@@ -1637,7 +1662,20 @@ async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
     Ok(Json(json!({"ok": true, "job_id": job_id.0, "warning": job_id.1})))
 }
 
-async fn run_issue(State(app): S, Path(id): Path<i64>) -> R {
+async fn run_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
+    // Optional body (the Run button sends none): wake_at is an integer epoch second.
+    let v: Value = if body.iter().all(|b| b.is_ascii_whitespace()) { json!({}) } else { serde_json::from_slice(&body).map_err(|e| bad(&e.to_string()))? };
+    let wake_at = match v.get("wake_at") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.as_i64().ok_or(bad("wake_at must be an integer epoch second"))?),
+        Some(_) => return Err(bad("wake_at must be an integer epoch second")),
+    };
+    if let Some(t) = wake_at {
+        // Server clock; the browser converts. 400 before anything is queued.
+        if !issues::valid_wake(db::now(), t) {
+            return Err(bad("wake_at must be between one minute and 90 days from now"));
+        }
+    }
     let job_id = {
         let c = app.db.lock().unwrap();
         let issue = issue_or_404(&c, id)?;
@@ -1651,7 +1689,7 @@ async fn run_issue(State(app): S, Path(id): Path<i64>) -> R {
                 }
             }
         }
-        issues::enqueue_run(&c, id, "user", app.canary.lock().unwrap().ok).map_err(conflict)?
+        issues::enqueue_run_as(&c, id, "user", None, app.canary.lock().unwrap().ok, wake_at).map_err(conflict)?
     };
     app.notify();
     Ok(Json(json!({"job_id": job_id})))
@@ -2022,7 +2060,7 @@ async fn add_issue_comment(State(app): S, Path(id): Path<i64>, Json(b): Json<New
         let cid = issues::add_comment(&c, &app.data, id, body, &b.attachments).map_err(conflict)?;
         // A mention that cannot run keeps the comment: a warning, never a lost message.
         let job = match run_as {
-            Some(a) => match issues::enqueue_run_as(&c, id, "mention", Some(a), app.canary.lock().unwrap().ok) {
+            Some(a) => match issues::enqueue_run_as(&c, id, "mention", Some(a), app.canary.lock().unwrap().ok, None) {
                 Ok(j) => Some(j),
                 Err(e) => {
                     warnings.push(e);
@@ -2160,7 +2198,7 @@ async fn update_agent(State(app): S, Path(id): Path<i64>, Json(v): Json<Value>) 
             }
         }
         let busy: i64 = c
-            .query_row("SELECT count(*) FROM jobs WHERE agent_id=?1 AND kind='agent_run' AND state IN ('queued','running')", [id], |r| r.get(0))
+            .query_row("SELECT count(*) FROM jobs WHERE agent_id=?1 AND kind='agent_run' AND (state='running' OR (state='queued' AND (not_before IS NULL OR not_before <= unixepoch())))", [id], |r| r.get(0))
             .unwrap_or(0);
         if busy > 0 {
             return Err(conflict("this agent has a run queued or active; wait for it first".into()));

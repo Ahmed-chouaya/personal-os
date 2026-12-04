@@ -279,8 +279,14 @@ async fn scheduler(app: Arc<App>) {
                                         // A cap or refusal would otherwise retry this autopilot every minute
                                         // without an event, because `next_at` never advances.
                                         Err(e) => {
-                                            autopilots::skip(&c, &a, now);
-                                            reason = format!("paused: {e}");
+                                            // A scheduled run holds the rolling issue for a while;
+                                            // retry next pass instead of skipping the cadence.
+                                            if e.contains("scheduled") {
+                                                reason = format!("waiting: {e}");
+                                            } else {
+                                                autopilots::skip(&c, &a, now);
+                                                reason = format!("paused: {e}");
+                                            }
                                         }
                                     }
                                 }
@@ -308,9 +314,9 @@ async fn scheduler(app: Arc<App>) {
 /// model is an OpenCode id may run; under the weekly-usage gate, only user jobs (as before).
 pub fn pick_cond(rate_limited: bool) -> &'static str {
     if rate_limited {
-        "state='queued' AND model LIKE '%/%' ORDER BY priority, id LIMIT 1"
+        "state='queued' AND (not_before IS NULL OR not_before <= unixepoch()) AND model LIKE '%/%' ORDER BY priority, id LIMIT 1"
     } else {
-        "state='queued' AND source='user' ORDER BY priority, id LIMIT 1"
+        "state='queued' AND (not_before IS NULL OR not_before <= unixepoch()) AND source='user' ORDER BY priority, id LIMIT 1"
     }
 }
 
@@ -331,7 +337,7 @@ async fn worker(app: Arc<App>) {
             } else if sched::usage_reason(&c, now).is_some() {
                 Some(pick_cond(false))
             } else {
-                Some("state='queued' ORDER BY priority, id LIMIT 1")
+                Some("state='queued' AND (not_before IS NULL OR not_before <= unixepoch()) ORDER BY priority, id LIMIT 1")
             };
             cond.and_then(|q| db::jobs_where(&c, q, []).ok()).and_then(|v| v.into_iter().next()).and_then(|job| {
                 let built = match job.kind.as_str() {
@@ -427,6 +433,15 @@ async fn worker(app: Arc<App>) {
                 finish(&app, &job, runner::Outcome::Crashed("This issue holds private context; open a new issue for a tool agent".into(), runner::RunResult::default()));
                 app.notify();
                 continue;
+            }
+            // A scheduled run was approved against the issue as it was; a later edit fails closed.
+            if let Some(fp) = job.scheduled_fingerprint.as_deref() {
+                if issues::fingerprint(&c, &issue) != fp {
+                    *app.running.lock().unwrap() = None;
+                    finish(&app, &job, runner::Outcome::Crashed("The issue changed since it was scheduled; press Run later again.".into(), runner::RunResult::default()));
+                    app.notify();
+                    continue;
+                }
             }
             if let Err(e) = issues::start_run(&c, &job) {
                 *app.running.lock().unwrap() = None;

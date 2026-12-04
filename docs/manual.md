@@ -12,10 +12,11 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - **Board:** the List/Board button (or **B**) shows columns by status (To do, In progress, In review, Blocked, Done), each paged on its own. A card's status control moves it; moving a card to Done or Cancelled while a run is active is refused, so a click never stops an agent silently. Cancelled issues stay in List. Your list/board choice, view and filters are remembered when you leave Work and come back.
   - **Labels:** tags on issues, shown on rows, cards and the issue page. Click a label on an issue to add or remove it; filter the list by one from the header. **Save this view…** in the sidebar stores the current filters and layout (list or board); a saved view can be renamed or deleted there, and its counts stay correct after a reload.
   - **New issue:** a title, a brief the agent reads, and who it is for. Assigning an agent starts a run immediately.
-  - **Issue page:** description, status, assignee and priority (changing any of them is one click), **Run**, the cost of its runs so far, and the activity: your comments, each run with its live steps and the agent's reply, the files it wrote, and status changes.
+  - **Issue page:** description, status, assignee and priority (changing any of them is one click), **Run**, **Run later…** (pick a local time; the issue then shows **Scheduled for …** with **Cancel**, and the assignee and project stay fixed until it runs or is cancelled), the cost of its runs so far, and the activity: your comments, each run with its live steps and the agent's reply, the files it wrote, and status changes.
   - **Comments** reach the next run, with up to 4 attachments each (images, PDFs, text and video), the newest 20 files in total. A comment written by an agent run is labelled **Agent**, and each run shows the agent that produced it, never yours.
   - **Mentions:** a line that starts with `@slug` (the agent's slug, lowercase, 2 to 32 characters) asks that agent to run on the issue, without changing who it is assigned to. Only the first mention line runs, and only in your own comments; the comment that mentioned the agent is always in its brief. A mention that cannot run (unknown agent, the Chief, a private issue, a run already queued, or the daily cap) still saves the comment and shows a warning instead of losing it.
-  - **Run caps:** 6 runs per issue and 30 per agent in a rolling 24 hours by default (Settings, General). A run you cancel before it starts is refunded; everything else counts, so a failing loop stops instead of spending your week.
+  - **Run caps:** 6 runs per issue and 30 per agent in a rolling 24 hours by default (Settings, General). A run you cancel before it starts is refunded; everything else counts, so a failing loop stops instead of spending your week. A scheduled run counts when you schedule it (and again when it starts), not twice.
+  - **Scheduling:** a scheduled run starts within a few seconds of its time, survives a restart, and is re-checked then: a closed issue cancels it, and an edited title, description or new comment fails it closed ("The issue changed since it was scheduled") so nobody runs a brief you did not approve. Scheduling and cancelling show in the issue's activity.
   - **The agent's own tools:** a workspace run has `./pos comment "<text>"`, `./pos attach <file>` and `./pos status <todo|in_review|blocked|done>` for its issue, limited to 60 calls and 40 MB per run. It cannot cancel or act as you.
   - An issue whose private-context agent (the Chief of staff) ran becomes **private** for good; a workspace agent can never be assigned to it then. The issue page offers **Copy for the Studio**, which opens a fresh untainted issue with the same brief and starts the Studio on it.
   - The chat picks the agent: a workspace agent for anything that produces files, the Chief only for planning and writing, because it has no tools.
@@ -26,7 +27,7 @@ The left rail switches pages. Most pages have a list column, a main view, and so
     - **No tools:** answers from the issue and its comments.
     - **Web (search):** searches the web with one search tool; it cannot fetch pages, write files, run commands or open a repo. Its reply is the result.
     - **Workspace:** shell, skills and files in a sandbox. Its reply and `outputs/` are the result.
-  - Only the no-tools profile can hold private context; web and workspace agents never receive it. Only a workspace agent can load skills. Editing is refused while it has a run queued or active.
+  - Only the no-tools profile can hold private context; web and workspace agents never receive it. Only a workspace agent can load skills. Editing is refused while it has a run running or due; a run scheduled for later does not block edits (it reads the instructions and skills when it starts).
 - **Projects:** repos an agent may review.
   - **Add:** a name, a slug (lowercase letters, digits and dashes; 2 to 32), a source (a folder inside your projects folder, or `https://github.com/owner/repo`) and an optional branch. The daemon clones a private **mirror** of it into its own data folder; your working copy is never touched.
   - **Review now** opens an issue and runs a workspace agent in a disposable copy of the branch's committed tree. The copy has no remote, no hooks and no credentials, so the agent can read the code but only hand back a patch in `outputs/`. Nothing is pushed.
@@ -50,7 +51,7 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - Research, account reads and images appear in the thread as collapsible steps. Reply to continue.
   - The panel on the right lists what the chat can see, propose and never do.
 - **Jobs:**
-  - **Queue:** Running, Needs attention, Queued.
+  - **Queue:** Running, Needs attention, **Scheduled** (with its time and a Cancel), Queued.
   - **History:** finished jobs by day.
   - **Departments:** filter the open view. Counts match the view. A department with nothing in the queue offers its finished jobs.
   - **Change schedules** (below the departments) opens Settings, Schedules.

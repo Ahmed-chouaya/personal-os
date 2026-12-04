@@ -3,7 +3,7 @@ import { Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
-import { api, ago, dayLabel, DEPARTMENT, type Job } from '../api'
+import { api, ago, dayLabel, DEPARTMENT, fmt, type Job } from '../api'
 import type { PageProps } from '../App'
 import { step, useListKeys } from '../keys'
 import { FullJob } from './Home'
@@ -26,11 +26,13 @@ export default function Jobs({ tick, nav, param }: PageProps) {
   const mine = (jobs.data ?? []).filter(j => !j.thread_id) // chat steps live in their thread
   // A chat message opened by id (Today tile, Ctrl+K) belongs in its conversation, not here.
   useEffect(() => { const t = (jobs.data ?? []).find(j => j.id === sel)?.thread_id; if (t) nav(`chat/${t}`) }, [sel, jobs.data, nav])
+  const now = Date.now() / 1000
+  const isScheduled = (j: Job) => j.state === 'queued' && !!j.not_before && j.not_before > now
   const all = mine.filter(j => !dept || DEPARTMENT[j.kind] === dept)
   const inTab = (j: Job) => (tab === 'queue' ? !isDone(j) : isDone(j))
   const deptCount = (d: string | null) => mine.filter(j => inTab(j) && (!d || DEPARTMENT[j.kind] === d)).length
   const doneHere = all.filter(isDone).length
-  const queue = [['Running', all.filter(j => j.state === 'running')], ['Needs attention', all.filter(j => j.state === 'failed' && !j.dismissed_at)], ['Queued', all.filter(j => j.state === 'queued')]] as const
+  const queue = [['Running', all.filter(j => j.state === 'running')], ['Needs attention', all.filter(j => j.state === 'failed' && !j.dismissed_at)], ['Scheduled', all.filter(isScheduled)], ['Queued', all.filter(j => j.state === 'queued' && !isScheduled(j))]] as const
   const done = all.filter(isDone)
   const ordered = tab === 'queue' ? queue.flatMap(([, l]) => l) : done
   useListKeys(d => setSel(s => Number(step(ordered.map(j => String(j.id)), s === null ? null : String(s), d)) || null), () => { setSel(null); setNewTask(false) })
@@ -41,11 +43,12 @@ export default function Jobs({ tick, nav, param }: PageProps) {
         <TableCell className="pl-5"><span className="flex items-center gap-2"><Dot tone={tone} />{label}</span></TableCell>
         <TableCell className="max-w-0 truncate font-medium">{j.title}{j.state === 'failed' && j.attempts > 1 ? <span className="font-normal text-muted-foreground">, failed {j.attempts} times</span> : null}</TableCell>
         <TableCell className="whitespace-nowrap text-muted-foreground">{DEPARTMENT[j.kind] ?? j.kind}</TableCell>
-        <TableCell className="whitespace-nowrap text-muted-foreground">{!j.started_at ? 'not started' : ago(j.started_at) === 'now' ? 'just now' : `${ago(j.started_at)} ago`}</TableCell>
+        <TableCell className="whitespace-nowrap text-muted-foreground">{isScheduled(j) ? `for ${fmt(j.not_before)}` : !j.started_at ? 'not started' : ago(j.started_at) === 'now' ? 'just now' : `${ago(j.started_at)} ago`}</TableCell>
+        <TableCell className="w-20 pr-4 text-right">{isScheduled(j) && <button type="button" className="text-xs underline" onClick={e => { e.stopPropagation(); void api(`/jobs/${j.id}/cancel`, 'POST').then(() => jobs.reload?.()) }}>Cancel</button>}</TableCell>
       </TableRow>
     )
   }
-  const head = <TableHeader><TableRow><TableHead className="w-32 pl-5">Status</TableHead><TableHead>Job</TableHead><TableHead className="w-44">Department</TableHead><TableHead className="w-28">Started</TableHead></TableRow></TableHeader>
+  const head = <TableHeader><TableRow><TableHead className="w-32 pl-5">Status</TableHead><TableHead>Job</TableHead><TableHead className="w-44">Department</TableHead><TableHead className="w-28">Started</TableHead><TableHead className="w-20" /></TableRow></TableHeader>
   let lastDay = ''
   return (
     <>
@@ -65,10 +68,10 @@ export default function Jobs({ tick, nav, param }: PageProps) {
                   ? <><button type="button" className="underline" onClick={() => nav('jobs/history')}>Show its {doneHere} finished {doneHere === 1 ? 'job' : 'jobs'}</button>, or <button type="button" className="underline" onClick={() => setDept(null)}>show every department</button>.</>
                   : <>Scheduled jobs start when they are due. <button type="button" className="underline" onClick={() => setNewTask(true)}>Add a task</button> or see the <a className="underline" href="#/settings/schedules">schedules</a>.</>}</Empty>
               : <Table className="table-fixed">{head}<TableBody>{queue.map(([name, l]) => l.length > 0 && [
-                <TableRow key={name} className="hover:bg-transparent"><TableCell colSpan={4} className="pt-4 pl-5 text-[12.5px] font-medium text-faint">{name} {l.length}</TableCell></TableRow>, ...l.map(row)])}</TableBody></Table>)
+                <TableRow key={name} className="hover:bg-transparent"><TableCell colSpan={5} className="pt-4 pl-5 text-[12.5px] font-medium text-faint">{name} {l.length}</TableCell></TableRow>, ...l.map(row)])}</TableBody></Table>)
             : done.length === 0 ? <Empty title={dept ? `No finished ${dept} jobs yet.` : 'No finished jobs yet.'}>{dept && <button type="button" className="underline" onClick={() => setDept(null)}>Show every department</button>}</Empty> : <Table className="table-fixed">{head}<TableBody>{done.map(j => {
               const d = dayLabel(j.finished_at ?? j.created_at)
-              const h = d !== lastDay ? (lastDay = d, <TableRow key={'d' + d} className="hover:bg-transparent"><TableCell colSpan={4} className="pt-4 pl-5 text-[12.5px] font-medium text-faint">{d}</TableCell></TableRow>) : null
+              const h = d !== lastDay ? (lastDay = d, <TableRow key={'d' + d} className="hover:bg-transparent"><TableCell colSpan={5} className="pt-4 pl-5 text-[12.5px] font-medium text-faint">{d}</TableCell></TableRow>) : null
               return [h, row(j)]
             })}</TableBody></Table>}
           </Section>

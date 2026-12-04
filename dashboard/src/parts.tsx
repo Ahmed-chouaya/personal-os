@@ -253,7 +253,9 @@ export function JobTrace({ job, onChange }: { job: Job; onChange?: () => void })
           {job.state === 'failed' && <Notice tone="bad">{friendlyError(job.error) || 'It failed without a reason.'} {job.attempts > 1 ? `Stopped after ${job.attempts} attempts.` : ''}{friendlyError(job.error) !== job.error && <span className="mt-1 block text-xs opacity-75">Error code: {job.error}</span>}</Notice>}
           {job.state === 'cancelled' && <p className="text-sm text-muted-foreground">{friendlyError(job.error) || 'Cancelled.'}</p>}
           {job.state === 'running' && <p className="flex items-center gap-2 text-sm text-run"><Play className="size-4" />Running since {clock(job.started_at ?? job.created_at)}.</p>}
-          {job.state === 'queued' && <p className="flex items-center gap-2 text-sm text-muted-foreground"><Clock className="size-4" />Queued {ago(job.created_at)} ago. It runs after the current job.</p>}
+          {job.state === 'queued' && (job.not_before && job.not_before > Date.now() / 1000
+            ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Clock className="size-4" />Scheduled for {new Date(job.not_before * 1000).toLocaleString()}. It starts then, not after the current job.</p>
+            : <p className="flex items-center gap-2 text-sm text-muted-foreground"><Clock className="size-4" />Queued {ago(job.created_at)} ago. It runs after the current job.</p>)}
           <dl className="grid grid-cols-[110px_1fr] gap-1.5 text-sm">
             <dt className="text-muted-foreground">Started</dt><dd>{fmt(job.started_at) || 'Not yet'}</dd>
             <dt className="text-muted-foreground">Finished</dt><dd>{fmt(job.finished_at) || '—'}</dd>
