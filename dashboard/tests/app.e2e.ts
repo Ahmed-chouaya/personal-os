@@ -403,6 +403,10 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await expect(screen.getByText('To do').first()).toBeVisible()
     await screen.getByLabel(`Move POS-${r.id}`).selectOption({ label: 'Done' })
     await until(async () => (await call(app.baseUrl, '/issues?status=done&limit=200')).items.some((i: { id: number }) => i.id === r.id), 'the card to move to Done')
+    // Leaving Work and coming back keeps the board and the filters.
+    await app.open('/#/team')
+    await app.open('/#/work')
+    await expect(screen.getByText('To do').first()).toBeVisible()
     // Paging: a cursor walks the table once, with no repeated ids.
     const seen = new Set<number>()
     let before: number | null = null

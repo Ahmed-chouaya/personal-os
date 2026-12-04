@@ -50,7 +50,26 @@ function useDebounced(tick: number, ms: number) {
   return v
 }
 
+type WorkPrefs = { builtin: Builtin; viewId: number | null; label: string; q: string; board: boolean }
+
+/** The list/board choice and the filters survive leaving the page (Work unmounts on navigation). */
+function readPrefs(): WorkPrefs {
+  try {
+    const p = JSON.parse(localStorage.getItem('pos.work') ?? '{}') as Partial<WorkPrefs>
+    return {
+      builtin: BUILTINS.some(b => b[0] === p.builtin) ? (p.builtin as Builtin) : 'all',
+      viewId: typeof p.viewId === 'number' ? p.viewId : null,
+      label: typeof p.label === 'string' ? p.label : 'none',
+      q: typeof p.q === 'string' ? p.q : '',
+      board: p.board === true,
+    }
+  } catch {
+    return { builtin: 'all', viewId: null, label: 'none', q: '', board: false }
+  }
+}
+
 export default function Work({ tick, nav, param, status: _s, runSteps }: PageProps) {
+  const prefs = useRef(readPrefs()).current
   const agents = useFetch<Agent[]>('/agents', tick)
   const projects = useFetch<Project[]>('/projects', tick)
   const labelsF = useFetch<Label[]>('/labels', tick)
@@ -59,11 +78,11 @@ export default function Work({ tick, nav, param, status: _s, runSteps }: PagePro
   const fromUrl = param && /^\d+$/.test(param) ? Number(param) : null
   const [sel, setSel] = useState<number | null>(fromUrl)
   const [creating, setCreating] = useState(false)
-  const [builtin, setBuiltin] = useState<Builtin>('all')
-  const [viewId, setViewId] = useState<number | null>(null)
-  const [label, setLabel] = useState('none')
-  const [q, setQ] = useState('')
-  const [board, setBoard] = useState(false)
+  const [builtin, setBuiltin] = useState<Builtin>(prefs.builtin)
+  const [viewId, setViewId] = useState<number | null>(prefs.viewId)
+  const [label, setLabel] = useState(prefs.label)
+  const [q, setQ] = useState(prefs.q)
+  const [board, setBoard] = useState(prefs.board)
   const [rows, setRows] = useState<IssueRow[]>([])
   const [next, setNext] = useState<number | null>(null)
   const [err, setErr] = useState('')
@@ -71,6 +90,14 @@ export default function Work({ tick, nav, param, status: _s, runSteps }: PagePro
   const [singleKeys] = useState(() => { try { return localStorage.getItem('pos.singleKeys') !== 'off' } catch { return true } })
   useEffect(() => { if (fromUrl !== null) { setSel(fromUrl); setCreating(false) } else { setSel(null) } }, [fromUrl])
   const saved = views.data?.find(v => v.id === viewId)
+  // Remember the list/board choice and filters for the next visit.
+  useEffect(() => {
+    try { localStorage.setItem('pos.work', JSON.stringify({ builtin, viewId, label, q, board })) } catch { /* private window */ }
+  }, [builtin, viewId, label, q, board])
+  // A saved view that was deleted stops being selected.
+  useEffect(() => {
+    if (viewId !== null && views.data && !views.data.some(v => v.id === viewId)) setViewId(null)
+  }, [viewId, views.data])
   const base: ViewQuery = saved?.query ?? BUILTINS.find(b => b[0] === builtin)![2]
   const filter: ViewQuery = { ...base, ...(label !== 'none' ? { label: Number(label) } : {}), ...(q.trim() ? { q: q.trim() } : {}) }
   const key = JSON.stringify(filter)
