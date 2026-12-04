@@ -1,15 +1,27 @@
 import { useEffect } from 'react'
+import type { ActionId, ItemAction } from './shortcuts'
 
-type Handlers = Partial<Record<'a' | 'e' | 'r' | 'u' | 'n', () => void>>
+type ItemHandlers = Partial<Record<ItemAction, () => void>>
+type PageHandlers = Partial<Record<ActionId, () => void>>
 
 /** The item A/E/R/U/N act on. Pinned to an item id, never to a list position (spec §3 safety rules). */
-export const itemKeys: { current: { id: string; map: Handlers } | null } = { current: null }
+export const itemKeys: { current: { id: string; map: ItemHandlers } | null } = { current: null }
 
-export function useItemKeys(id: string | null, map: Handlers) {
+export function useItemKeys(id: string | null, map: ItemHandlers) {
   useEffect(() => {
     if (!id) return
     itemKeys.current = { id, map }
     return () => { if (itemKeys.current?.id === id) itemKeys.current = null }
+  })
+}
+
+/** Page-scoped actions (the Work board) register here; the dispatcher calls only a mounted page. */
+export const pageActions: { current: PageHandlers } = { current: {} }
+
+export function usePageAction(id: ActionId, fn: () => void) {
+  useEffect(() => {
+    pageActions.current[id] = fn
+    return () => { delete pageActions.current[id] }
   })
 }
 

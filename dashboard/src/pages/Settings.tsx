@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Plus, Search } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -6,12 +6,13 @@ import { Switch } from '@/components/ui/switch'
 import { toast } from 'sonner'
 import { Textarea } from '@/components/ui/textarea'
 import { api, type Agent, type Autopilot, type Label, type Project, type Tool } from '../api'
+import { ACTIONS, DEFAULTS, fromEvent, label, setBinding, setCapturing, setSingleKeys, text, useShortcuts, resetAll, resetBinding, type ActionId } from '../shortcuts'
 import type { PageProps } from '../App'
 import type { Catalog } from '../model-picker'
 import { appName, Column, Header, ListItem } from '../shell'
-import { Act, Dot, Section, Segmented, useFetch, useOnline } from '../ui'
+import { Act, Dot, Kbd, Section, Segmented, useFetch, useOnline } from '../ui'
 
-const SECTIONS = [['general', 'General'], ['schedules', 'Schedules'], ['accounts', 'Accounts and permissions'], ['goals', 'Goals and memory'], ['labels', 'Labels']] as const
+const SECTIONS = [['general', 'General'], ['schedules', 'Schedules'], ['accounts', 'Accounts and permissions'], ['goals', 'Goals and memory'], ['labels', 'Labels'], ['shortcuts', 'Shortcuts']] as const
 
 export default function Settings({ tick, param, status }: PageProps) {
   const sec = SECTIONS.find(([id]) => id === param)?.[0] ?? 'general'
@@ -28,6 +29,7 @@ export default function Settings({ tick, param, status }: PageProps) {
           {sec === 'accounts' && <Accounts tick={tick} />}
           {sec === 'goals' && <Files />}
           {sec === 'labels' && <Labels />}
+          {sec === 'shortcuts' && <Shortcuts />}
         </div></div>
       </section>
     </>
@@ -79,7 +81,6 @@ function useSettings(tick: number) {
 
 function General({ tick }: { tick: number }) {
   const s = useSettings(tick)
-  const [keysOn, setKeysOn] = useState(() => { try { return localStorage.getItem('pos.singleKeys') !== 'off' } catch { return true } })
   return (
     <>
       <H2 lead="Limits that keep background work in check, and how the app behaves.">General</H2>
@@ -87,8 +88,8 @@ function General({ tick }: { tick: number }) {
         {GENERAL.map(([k, q, hint]) => <Row key={k} q={q} hint={hint}>
           {k === 'model' ? <ModelSelect value={s.value(k)} onChange={v => s.change(k, v)} tick={tick} /> : <Input className={k === 'projects_root' ? 'w-64' : 'w-28'} aria-label={q} value={s.value(k)} onChange={e => s.change(k, e.target.value)} />}
         </Row>)}
-        <Row q="Single-key shortcuts" hint="Keys like A, R and G then J. Turn off if they get in your way. Takes effect after a reload.">
-          <Switch aria-label="Single-key shortcuts" checked={keysOn} onCheckedChange={v => { setKeysOn(v); try { localStorage.setItem('pos.singleKeys', v ? 'on' : 'off') } catch { /* ignore */ } }} />
+        <Row q="Single-key shortcuts" hint="Turn them off, and rebind anything, in Shortcuts.">
+          <a className="text-sm underline" href="#/settings/shortcuts">Open Shortcuts</a>
         </Row>
         <div className="flex items-center gap-3 pt-4"><Act variant="default" onRun={s.save}>Save changes</Act><span className="text-sm text-muted-foreground" role="status">{s.state}</span></div>
       </>}</Section>
@@ -246,5 +247,94 @@ function Labels() {
         <span className="text-sm text-muted-foreground" role="status">{msg}</span>
       </div>
     </>}</Section>
+  </>
+}
+
+/** v5 shortcuts: the toggle, the table and the modal capture (spec `v5-shortcuts.md`). */
+function Shortcuts() {
+  const sc = useShortcuts()
+  const [editing, setEditing] = useState<ActionId | null>(null)
+  const [err, setErr] = useState('')
+  const [first, setFirst] = useState<string | null>(null)
+  const timer = useRef<number | null>(null)
+  const editedItems = ACTIONS.filter(a => a.scope === 'item' && sc.bindings[a.id] !== DEFAULTS[a.id])
+
+  const close = () => {
+    if (timer.current) window.clearTimeout(timer.current)
+    timer.current = null
+    setFirst(null)
+    setEditing(null)
+    setErr('')
+    setCapturing(false)
+  }
+  const open = (id: ActionId) => { setErr(''); setFirst(null); setEditing(id); setCapturing(true) }
+
+  useEffect(() => {
+    if (!editing) return
+    const save = (binding: string) => {
+      const e = setBinding(editing, binding)
+      if (e) { setErr(e); return }
+      close()
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      if (e.key === 'Escape' || e.key === 'Tab' || e.key === 'Enter') { close(); return }
+      const p = fromEvent(e)
+      if (!p) { setErr('That key cannot be used; try a letter, two keys, or Ctrl/Cmd + a letter.'); return }
+      if (p.kind === 'chord') { save(text(p)); return }
+      if (p.kind !== 'key') return
+      if (first === null) {
+        setFirst(p.key)
+        setErr('')
+        timer.current = window.setTimeout(() => setFirst(f => { if (f !== null) save(f); return null }), 1000)
+        return
+      }
+      if (timer.current) window.clearTimeout(timer.current)
+      timer.current = null
+      save(`${first} ${p.key}`)
+    }
+    addEventListener('keydown', onKey, true)
+    return () => removeEventListener('keydown', onKey, true)
+  }, [editing, first])
+
+  // Leaving the page must not leave the dispatcher suspended.
+  useEffect(() => () => { setCapturing(false) }, [])
+
+  const resetOne = (id: ActionId) => { resetBinding(id); toast('Reset to the default.') }
+  const resetEverything = () => {
+    const changed = editedItems.map(a => `\n- ${a.label}: ${label(sc.bindings[a.id])} → ${label(DEFAULTS[a.id])}`).join('')
+    if (confirm(`Reset every shortcut to its default?${changed ? `\n${changed}` : ''}`)) { resetAll(); toast('Every shortcut is back to its default.') }
+  }
+
+  return <>
+    <H2 lead="Every shortcut in one place. Changes apply at once and are stored in this browser.">Shortcuts</H2>
+    <Row q="Single-key shortcuts" hint="Keys like A, R and G then W. Turn off if they get in your way; arrows and Esc keep working.">
+      <Switch aria-label="Single-key shortcuts" checked={sc.singleKeys} onCheckedChange={v => setSingleKeys(v)} />
+    </Row>
+    {editedItems.length > 0 && <p className="mt-3 text-sm text-needs">Accept, edit, reject, useful or not useful uses a custom key: {editedItems.map(a => `${a.label} ${label(sc.bindings[a.id])}`).join(', ')}.</p>}
+    <div className="mt-4 divide-y">
+      {ACTIONS.map(a => (
+        <div key={a.id} className="flex items-center gap-3 py-3">
+          <div className="min-w-0 flex-1"><div className="text-sm font-medium">{a.label}</div><div className="text-[13px] text-muted-foreground">{a.desc}{a.scope !== 'global' ? ` · ${a.scope === 'work' ? 'on Work' : 'with an item selected'}` : ''}</div></div>
+          <Kbd k={label(sc.bindings[a.id])} />
+          <Button variant="outline" size="sm" aria-label={`Change ${a.label}`} onClick={() => open(a.id)}>Change</Button>
+          <Button variant="ghost" size="sm" aria-label={`Reset ${a.label}`} onClick={() => resetOne(a.id)}>Reset</Button>
+        </div>
+      ))}
+    </div>
+    <div className="flex items-center gap-3 pt-4"><Button variant="outline" onClick={resetEverything}>Reset all</Button><span className="text-sm text-muted-foreground">Fixed: arrow keys and Esc.</span></div>
+    {editing && (
+      <div role="dialog" aria-modal="true" aria-label={`Change ${ACTIONS.find(a => a.id === editing)?.label}`} className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-4">
+        <div className="w-full max-w-md rounded-2xl border bg-card p-5 shadow-xl">
+          <h2 className="text-lg font-semibold">Change {ACTIONS.find(a => a.id === editing)?.label}</h2>
+          <p className="mt-1 text-sm text-muted-foreground">Press the new key{first ? ` — now press the second key after ${first.toUpperCase()}` : ', or two keys in a row'}.</p>
+          <p className="mt-3 font-mono text-2xl" aria-live="polite">{first ? `${first.toUpperCase()} then …` : 'Listening…'}</p>
+          {err && <p role="alert" className="mt-2 text-sm text-bad">{err}</p>}
+          <div className="mt-4 flex gap-2"><Button variant="outline" size="sm" onClick={close}>Cancel (Esc)</Button></div>
+        </div>
+      </div>
+    )}
   </>
 }

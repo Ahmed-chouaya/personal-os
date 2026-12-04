@@ -12,6 +12,7 @@ import { api, ago, type Action, type Job, type Opportunity } from '../api'
 import type { PageProps } from '../App'
 import { appName, Header } from '../shell'
 import { Dot, Kbd, useFetch } from '../ui'
+import { hintFor } from '../shortcuts'
 
 type Tone = 'needs' | 'ok' | 'bad' | 'run' | 'faint'
 interface CardData extends Record<string, unknown> { icon: typeof Mail; title: string; sub: string; tone?: Tone; status?: string; meta?: string; progress?: number; href: string; inOut: [boolean, boolean] }
@@ -106,7 +107,7 @@ export default function Overview({ tick, status, needs, assistant, nav }: PagePr
     <>
       <section className="flex min-w-0 flex-1 flex-col">
         <Header crumb="Personal OS" title="Overview">
-          <Button variant="outline" size="sm" className="w-72 justify-start text-muted-foreground" onClick={() => dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }))}>Search or run a command<span className="flex-1" /><Kbd k="Ctrl K" /></Button>
+          <Button variant="outline" size="sm" className="w-72 justify-start text-muted-foreground" onClick={() => dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }))}>Search or run a command<span className="flex-1" /><Kbd k={hintFor('palette')} /></Button>
           <Button size="sm" onClick={() => nav('jobs/new')}>New task</Button>
         </Header>
         <div className="relative flex-1" aria-label="How work flows: sources feed departments, departments feed what needs you">

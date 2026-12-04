@@ -5,12 +5,13 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils'
 import { api, clock, type LogEvent, type Status } from './api'
 import { Dot, Kbd, useFetch } from './ui'
+import { hintFor } from './shortcuts'
 
 export const PAGES = [
-  { id: 'work', label: 'Work', icon: ListTodo, key: 'w' },
-  { id: 'team', label: 'Team', icon: Users, key: 't' },
-  { id: 'projects', label: 'Projects', icon: GitBranch, key: 'p' },
-  { id: 'chat', label: 'Chat', icon: MessageSquare, key: 'c' },
+  { id: 'work', label: 'Work', icon: ListTodo },
+  { id: 'team', label: 'Team', icon: Users },
+  { id: 'projects', label: 'Projects', icon: GitBranch },
+  { id: 'chat', label: 'Chat', icon: MessageSquare },
 ] as const
 
 /** The old pages, kept under Help › System (v5 §3). */
@@ -109,7 +110,7 @@ export function Assistant({ tick, status, needs, nav }: { tick: number; status: 
   const connected = Object.entries(conns ?? {}).filter(([, v]) => v.connected)
   return (
     <aside aria-label="Chief of staff" className="hidden w-[340px] shrink-0 flex-col border-l bg-card xl:flex">
-      <div className="flex h-14 shrink-0 items-center px-4"><h2 className="text-base font-semibold tracking-tight">Chief of staff</h2><span className="flex-1" /><Kbd k="Ctrl J" /></div>
+      <div className="flex h-14 shrink-0 items-center px-4"><h2 className="text-base font-semibold tracking-tight">Chief of staff</h2><span className="flex-1" /><Kbd k={hintFor('assistant')} /></div>
       <div className="grid flex-1 auto-rows-min grid-cols-2 gap-2.5 overflow-auto px-3.5">
         <a href="#/home" className={cn('rounded-2xl border p-3', needs.total ? 'border-needs bg-needs text-black' : 'bg-background hover:border-foreground/30')}>
           <p className="text-[13px] font-semibold">Needs you</p>

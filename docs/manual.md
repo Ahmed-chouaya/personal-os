@@ -62,12 +62,15 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - A search box.
 - **Opportunities:** grouped as Testing now, New and Decided. Each one has a status (New, Testing, Worth it, Dropped) and notes. Open ones feed the weekly review. **Make it an issue** turns one into an issue (once), linked both ways; the opportunity then leaves the weekly-review prompt.
 - **Settings:**
-  - **General:** limits (pause threshold, daily runs, inbox cap, agent runs per issue and per agent per day), brief hour, late-post window, model for background jobs, projects folder, and single-key shortcuts on or off.
+  - **General:** limits (pause threshold, daily runs, inbox cap, agent runs per issue and per agent per day), brief hour, late-post window, model for background jobs, and projects folder.
+  - **Shortcuts:** every shortcut with its current key, **Change** (press the new chord or two keys), **Reset**, **Reset all**, and the single-key switch. Changes apply at once and stay in this browser; arrows and Esc are fixed.
   - **Schedules:** one autopilot per department: how often, an optional agent to run it (otherwise the usual job), **Run now**, and **Turn it back on** when it paused itself. An autopilot pauses after 5 failed runs in a row and appears in Needs you; 0 days turns it off. An Engineering review can name a **project** instead of your busiest repo, but only when it runs on an agent.
   - **Accounts and permissions:** connect any app through Composio and choose which read-only actions the chat may use.
   - **Goals and memory:** edit goals.md and memory.md.
 
 ## Keyboard
+
+**Defaults — yours may differ; change them in Settings, Shortcuts.** This list is what a fresh install uses.
 
 - **Ctrl+J:** ask your chief of staff from anywhere: the assistant panel's box when it's on screen, otherwise the palette in Ask mode.
 - **Ctrl+K:** search pages, jobs, results, chats and commands. **Tab** switches the same box to asking the chat, and Enter sends.
@@ -86,8 +89,8 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - **E:** edit.
   - **R:** reject.
   - **U / N:** useful / not useful.
-- **?** shows every shortcut.
-- Shortcuts never fire while typing. They can be turned off in Settings, General.
+- **?** shows every shortcut, with your current keys.
+- Plain keys never fire while you are typing in a field; Ctrl K and Ctrl J are the only ones that do. Single keys can be turned off in Settings, Shortcuts (arrows and Esc still work).
 
 ## How to
 

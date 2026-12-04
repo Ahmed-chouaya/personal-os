@@ -36,10 +36,19 @@ export function fuzzy(query: string, text: string): number {
 }
 
 /** Single-key shortcuts must not fire while typing, with modifiers, on key repeat, or under a dialog (spec §6). */
+/**
+ * The typing and dialog guard for plain keys, sequences and navigation chords. Modifiers are not
+ * rejected here: a chord's modifier set is checked by the registry. Composition is ignored.
+ */
 export function shortcutAllowed(e: KeyboardEvent, enabled: boolean): boolean {
-  if (!enabled || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return false
-  const el = e.target as HTMLElement | null
-  if (el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName))) return false
+  if (!enabled || e.repeat || e.isComposing || e.keyCode === 229) return false
+  const isField = (x: Element | null | undefined) => {
+    const el = x as HTMLElement | null
+    return !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || !!el.closest?.('[contenteditable],[role=textbox],[role=spinbutton]'))
+  }
+  const path = typeof e.composedPath === 'function' ? e.composedPath() : []
+  if (isField((path[0] as Element | undefined) ?? (e.target as Element | null))) return false
+  if (isField(document.activeElement)) return false
   if (document.querySelector('[role=dialog][aria-modal=true]')) return false
   return true
 }

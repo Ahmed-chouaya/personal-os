@@ -11,6 +11,7 @@ import { api, ago, clock, DEPARTMENT, fmt, type Action, type Deliverable, type J
 import { PROPOSAL_COPY } from './logic'
 import { useItemKeys } from './keys'
 import { Act, friendlyError, Kbd, SafeResponse, useOnline } from './ui'
+import { hintFor } from './shortcuts'
 
 const PLATFORM: Record<string, string> = { linkedin: 'LinkedIn', x: 'X', reddit: 'Reddit' }
 // Needs you moves to the next item after an action, so the confirmation has to outlive the card.
@@ -58,9 +59,9 @@ export function ProposalView({ p, compact = false, active = false, onDone }: { p
       setState('accepted'); setMode(m => (m === 'schedule' ? m : 'view')); if (DONE[p.kind]) toast.success(DONE[p.kind]); onDone?.() }, e => setErr(String(e.message)))
   const reject = () => api(`/proposals/${p.id}/dismiss`, 'POST', { reason: reason || null }).then(() => { setState('dismissed'); toast(reason ? 'Rejected. The chat will learn from your reason.' : 'Rejected.'); onDone?.() }, e => setErr(String(e.message)))
   useItemKeys(active && pending && online && mode === 'view' ? `p${p.id}` : null, {
-    a: () => { if (p.kind === 'post') setMode('schedule'); else void accept() },
-    e: () => editable && setMode('edit'),
-    r: () => setMode('reject'),
+    'item.accept': () => { if (p.kind === 'post') setMode('schedule'); else void accept() },
+    'item.edit': () => editable && setMode('edit'),
+    'item.reject': () => setMode('reject'),
   })
   const scheduleInit = { platform: String(p.payload.platform ?? 'linkedin'), text: String(p.payload.text ?? ''), title: (p.payload.title as string) ?? '', subreddit: (p.payload.subreddit as string) ?? '', creative: (p.payload.creative_job_id as number) ?? null }
   return (
@@ -85,10 +86,10 @@ export function ProposalView({ p, compact = false, active = false, onDone }: { p
       {pending && mode !== 'schedule' && (
         <div className={cn('flex flex-wrap items-center gap-2', compact ? 'border-t px-4 py-3' : 'sticky bottom-0 -mx-8 mt-6 border-t bg-background/90 px-8 py-3 backdrop-blur')}>
           {mode === 'view' && <>
-            <Act variant="default" k={active ? 'A' : undefined} onRun={async () => (p.kind === 'post' ? setMode('schedule') : accept())}>{p.kind === 'post' ? 'Open schedule form' : p.kind === 'research' ? 'Send' : p.kind === 'memory' ? 'Save' : p.kind === 'read' ? 'Read' : p.kind === 'studio' ? 'Make it' : p.kind === 'create_issue' ? 'Create it' : 'Make image'}</Act>
-            {editable && <Button variant="outline" size="sm" disabled={!online} onClick={() => setMode('edit')}>Edit{active && <Kbd k="E" />}</Button>}
+            <Act variant="default" k={active ? hintFor('item.accept') : undefined} onRun={async () => (p.kind === 'post' ? setMode('schedule') : accept())}>{p.kind === 'post' ? 'Open schedule form' : p.kind === 'research' ? 'Send' : p.kind === 'memory' ? 'Save' : p.kind === 'read' ? 'Read' : p.kind === 'studio' ? 'Make it' : p.kind === 'create_issue' ? 'Create it' : 'Make image'}</Act>
+            {editable && <Button variant="outline" size="sm" disabled={!online} onClick={() => setMode('edit')}>Edit{active && <Kbd k={hintFor('item.edit')} />}</Button>}
             <span className="flex-1" />
-            <Button variant="ghost" size="sm" disabled={!online} onClick={() => setMode('reject')}>Not this one{active && <Kbd k="R" />}</Button>
+            <Button variant="ghost" size="sm" disabled={!online} onClick={() => setMode('reject')}>Not this one{active && <Kbd k={hintFor('item.reject')} />}</Button>
           </>}
           {mode === 'edit' && <><Act variant="default" onRun={() => accept({ ...p.payload, [field]: draft })}>Accept edited text</Act><Button variant="ghost" size="sm" onClick={() => { setDraft(payloadText(p)); setMode('view') }}>Cancel</Button><span className="text-xs text-muted-foreground">The daemon checks your edit before it runs.</span></>}
           {mode === 'reject' && <><Input className="h-8 min-w-48 flex-1" autoFocus placeholder="Why not? (optional, the chat learns from it)" value={reason} onChange={e => setReason(e.target.value)} aria-label="Reason for rejecting"
@@ -166,7 +167,7 @@ export function ResultView({ job, active }: { job: Job; active: boolean }) {
   const [msg, setMsg] = useState<string | null>(null)
   const score = (s: 1 | -1, reason?: string) => api<{ topic_paused: boolean }>(`/jobs/${job.id}/score`, 'POST', { score: s, reason: reason ?? null, note: note || null })
     .then(r => { const m = r.topic_paused ? 'Saved. This topic is now paused after three “not useful” answers; unpause it in Settings, Schedules.' : 'Saved.'; setMsg(m); toast.success(s > 0 ? 'Marked useful' : 'Marked not useful', { description: r.topic_paused ? m : undefined }) }, e => setMsg(String(e.message)))
-  useItemKeys(active && online && job.score === null ? `r${job.id}` : null, { u: () => void score(1), n: () => setAskReason(true) })
+  useItemKeys(active && online && job.score === null ? `r${job.id}` : null, { 'item.useful': () => void score(1), 'item.not_useful': () => setAskReason(true) })
   const drafts = job.kind === 'drafts' ? (job.output ?? '').split(/^\s*---\s*$/m).map(s => s.trim()).filter(Boolean) : null
   return (
     <div className="flex min-h-full flex-col">
@@ -183,8 +184,8 @@ export function ResultView({ job, active }: { job: Job; active: boolean }) {
           <Act onRun={() => score(-1)}>Save</Act>
         </> : <>
           <span className="text-sm text-muted-foreground">Was this useful? Your answer shapes the next ones.</span><span className="flex-1" />
-          <Act onRun={() => score(1)} k={active ? 'U' : undefined}><Check className="size-3.5" />Useful</Act>
-          <Button variant="outline" size="sm" disabled={!online} onClick={() => setAskReason(true)}><X className="size-3.5" />Not useful{active && <Kbd k="N" />}</Button>
+          <Act onRun={() => score(1)} k={active ? hintFor('item.useful') : undefined}><Check className="size-3.5" />Useful</Act>
+          <Button variant="outline" size="sm" disabled={!online} onClick={() => setAskReason(true)}><X className="size-3.5" />Not useful{active && <Kbd k={hintFor('item.not_useful')} />}</Button>
         </>}
         <span className="flex-1" />
         <Act variant="ghost" onRun={() => api('/opportunities', 'POST', { title: job.title, job_id: job.id }).then(() => setMsg('Tracked on Opportunities.'))}>Track as opportunity</Act>

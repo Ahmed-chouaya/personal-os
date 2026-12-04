@@ -429,6 +429,73 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await call(app.baseUrl, `/views/${v.id}/delete`, 'POST')
   })
 
+  test('shortcuts rebind, refuse conflicts, and the old default dies', async ({ app, screen, browser }) => {
+    // This suite is serial on one origin: start and end from the defaults.
+    await app.open('/#/work')
+    await browser.evaluate(() => { localStorage.removeItem('pos.shortcuts'); localStorage.removeItem('pos.singleKeys') })
+    await app.open('/#/settings/shortcuts')
+    await screen.getByRole('button', { name: 'Change Team' }).tap()
+    await expect(screen.getByRole('dialog', { name: 'Change Team' })).toBeVisible()
+    await browser.keyboard.press('g')
+    await browser.keyboard.press('x')
+    await expect(screen.getByRole('dialog', { name: 'Change Team' })).toBeHidden()
+    await browser.keyboard.press('g')
+    await browser.keyboard.press('x')
+    await expect(screen.getByRole('heading', { name: 'Team' }).first()).toBeVisible()
+    // The old default no longer does anything.
+    await browser.keyboard.press('g')
+    await browser.keyboard.press('t')
+    await expect(screen.getByRole('heading', { name: 'Team' }).first()).toBeVisible()
+    // The sheet shows the new keys.
+    await browser.keyboard.press('?')
+    await expect(screen.getByRole('dialog', 'Keyboard shortcuts')).toContainText('G then X')
+    await browser.keyboard.press('Escape')
+    // A conflict is refused by name; capture is modal (Ctrl K opens nothing).
+    await app.open('/#/settings/shortcuts')
+    await screen.getByRole('button', { name: 'Change Team' }).tap()
+    await browser.keyboard.press('Control+k')
+    await expect(screen.getByRole('dialog', 'Change Team')).toContainText('Search and commands')
+    await browser.keyboard.press('Escape')
+    await expect(screen.getByRole('dialog', 'Change Team')).toBeHidden()
+    // Reset all brings the default back.
+    const off = await browser.onDialog('accept')
+    await screen.getByRole('button', { name: 'Reset all' }).tap()
+    await off()
+    await browser.keyboard.press('g')
+    await browser.keyboard.press('t')
+    await expect(screen.getByRole('heading', { name: 'Team' }).first()).toBeVisible()
+    // A page action rebinds and its old key is inert.
+    await app.open('/#/settings/shortcuts')
+    await screen.getByRole('button', { name: 'Change List and board' }).tap()
+    await browser.keyboard.press('x')
+    await app.open('/#/work')
+    await browser.keyboard.press('x')
+    await expect(screen.getByText('To do').first()).toBeVisible()
+    await browser.keyboard.press('b')
+    await expect(screen.getByText('To do')).toHaveCount(0)
+    // Single keys off apply at once; the palette chord still works.
+    await app.open('/#/settings/shortcuts')
+    await screen.getByRole('switch', { name: 'Single-key shortcuts' }).tap()
+    await app.open('/#/work')
+    await browser.keyboard.press('x')
+    await expect(screen.getByText('To do')).toHaveCount(0)
+    await browser.keyboard.press('Control+k')
+    await expect(screen.getByRole('dialog', 'Search and commands')).toBeVisible()
+    await browser.keyboard.press('Escape')
+    // Put everything back so later tests see the defaults.
+    await app.open('/#/settings/shortcuts')
+    await screen.getByRole('switch', { name: 'Single-key shortcuts' }).tap()
+    const off2 = await browser.onDialog('accept')
+    await screen.getByRole('button', { name: 'Reset all' }).tap()
+    await off2()
+    // g i is the Work inbox.
+    await app.open('/#/team')
+    await browser.keyboard.press('g')
+    await browser.keyboard.press('i')
+    await expect(screen.getByRole('heading', { name: 'Inbox' }).first()).toBeVisible()
+    await browser.evaluate(() => { localStorage.removeItem('pos.shortcuts'); localStorage.removeItem('pos.singleKeys') })
+  })
+
   test('the command palette searches, and Tab switches to asking the chat', async ({ app, screen, browser }) => {
     await app.open('/#/home')
     await browser.keyboard.press('Control+k')

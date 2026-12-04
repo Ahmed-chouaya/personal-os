@@ -10,7 +10,8 @@ import { Deliverables } from '../parts'
 import type { PageProps } from '../App'
 import { Column, GroupLabel, Header, ListItem } from '../shell'
 import { Dot, Empty, Section, friendlyError, useFetch } from '../ui'
-import { shortcutAllowed } from '../logic'
+import { hintFor } from '../shortcuts'
+import { usePageAction } from '../keys'
 import { toast } from 'sonner'
 
 const STATUS: Record<string, [string, 'run' | 'needs' | 'bad' | 'ok' | 'faint']> = {
@@ -69,7 +70,7 @@ function readPrefs(): WorkPrefs {
 }
 
 export default function Work({ tick, nav, param, status: _s, runSteps }: PageProps) {
-  const prefs = useRef(readPrefs()).current
+  const [prefs] = useState(readPrefs)
   const agents = useFetch<Agent[]>('/agents', tick)
   const projects = useFetch<Project[]>('/projects', tick)
   const labelsF = useFetch<Label[]>('/labels', tick)
@@ -87,8 +88,9 @@ export default function Work({ tick, nav, param, status: _s, runSteps }: PagePro
   const [next, setNext] = useState<number | null>(null)
   const [err, setErr] = useState('')
   const [viewName, setViewName] = useState('')
-  const [singleKeys] = useState(() => { try { return localStorage.getItem('pos.singleKeys') !== 'off' } catch { return true } })
   useEffect(() => { if (fromUrl !== null) { setSel(fromUrl); setCreating(false) } else { setSel(null) } }, [fromUrl])
+  // #/work/inbox is the one way go.review asks for the Inbox filter (works mounted or not).
+  useEffect(() => { if (param === 'inbox') { setBuiltin('inbox'); setViewId(null); setLabel('none'); setQ(''); setSel(null) } }, [param])
   const saved = views.data?.find(v => v.id === viewId)
   // Remember the list/board choice and filters for the next visit.
   useEffect(() => {
@@ -124,15 +126,8 @@ export default function Work({ tick, nav, param, status: _s, runSteps }: PagePro
   const choose = (b: Builtin) => { setBuiltin(b); setViewId(null); setLabel('none'); setQ(''); setSel(null); setErr('') }
   const chooseView = (v: SavedView) => { setViewId(v.id); setBoard(v.mode === 'board'); setLabel('none'); setQ(''); setSel(null); setErr('') }
 
-  // B toggles List/Board, only when typing is not happening and single keys are on.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key.toLowerCase() !== 'b' || !shortcutAllowed(e, singleKeys)) return
-      setBoard(b => !b)
-    }
-    addEventListener('keydown', onKey)
-    return () => removeEventListener('keydown', onKey)
-  }, [singleKeys])
+  // The board action is page-scoped: the dispatcher calls it only while Work is mounted.
+  usePageAction('work.board', () => setBoard(b => !b))
 
   const more = () => {
     if (!next) return
@@ -183,7 +178,7 @@ export default function Work({ tick, nav, param, status: _s, runSteps }: PagePro
               <option value="none">All labels</option>
               {(labelsF.data ?? []).map(l => <option key={l.id} value={String(l.id)}>{l.name}</option>)}
             </select>
-            <Button variant={board ? 'default' : 'outline'} size="sm" aria-pressed={board} onClick={() => setBoard(b => !b)} title="Toggle board (B)">{board ? 'Board' : 'List'}</Button>
+            <Button variant={board ? 'default' : 'outline'} size="sm" aria-pressed={board} onClick={() => setBoard(b => !b)} title={`Toggle board (${hintFor('work.board')})`}>{board ? 'Board' : 'List'}</Button>
             <Button variant="outline" size="sm" onClick={() => { setCreating(true); setSel(null) }}><Plus className="size-4" />New issue</Button>
           </div>
         </Header>

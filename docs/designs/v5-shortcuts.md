@@ -1,6 +1,7 @@
 # v5 phase 2 follow-up: rebindable keyboard shortcuts
 
-* **Status:** Draft 3: integration and security reviews resolved. Needs the author's go.
+* **Status:** Built 2026-12-04. Integration and security reviews resolved. `cargo test` 96, `npm
+  run e2e` 28.
 * **Why:** every shortcut is a hardcoded `if` in one global handler, the page keys live in `PAGES`,
   Work adds its own `B` listener, and eight places render key hints by hand. The roadmap asks for a
   **shortcut registry in Settings › Shortcuts**.

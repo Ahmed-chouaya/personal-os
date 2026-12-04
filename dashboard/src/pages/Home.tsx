@@ -9,6 +9,7 @@ import { JobTrace, PostProblem, ProposalView, ResultView } from '../parts'
 import { Column, GroupLabel, Header, ListItem } from '../shell'
 import { Skeleton } from '@/components/ui/skeleton'
 import { friendlyError, Kbd, Segmented, useFetch } from '../ui'
+import { hintFor } from '../shortcuts'
 
 const LAST_SEEN = 'pos.lastSeen'
 
@@ -72,7 +73,7 @@ export default function Home({ tick, nav, status, needs, needsReady, assistant }
       <section className="flex min-w-0 flex-1 flex-col">
         <Header title={selected ? GROUPS[selected.group] : 'Needs you'}>
           {shown.length > 0 && <span className="text-sm text-muted-foreground">{selected ? `${shown.indexOf(selected) + 1} of ${shown.length}` : `${shown.length} waiting`}</span>}
-          <Kbd k="J" /><Kbd k="K" />
+          <Kbd k={hintFor('move.down')} /><Kbd k={hintFor('move.up')} />
         </Header>
         <div className="flex-1 overflow-auto">
           {!needsReady ? <div className="mx-auto grid max-w-[720px] gap-4 px-8 py-10" aria-busy="true"><Skeleton className="h-9 w-2/3" /><Skeleton className="h-28 w-full" /><Skeleton className="h-5 w-1/2" /></div> : selected?.autopilot ? (
