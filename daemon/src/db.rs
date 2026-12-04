@@ -119,6 +119,23 @@ CREATE TABLE IF NOT EXISTS views(
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 ";
 
+/// Migration v6 (additive): squads, the agents' squad link, and the local member roster.
+pub const V6_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS squads(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  name_key TEXT NOT NULL UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS members(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+";
+
 /// User-editable settings with defaults. Values are stored as text.
 pub const SETTINGS: &[(&str, &str)] = &[
     ("weekly_threshold", "30"),
@@ -165,6 +182,7 @@ pub const MIGRATIONS: &[(i64, Step, bool)] = &[
     (3, Step::Fn(v3), false),
     (4, Step::Fn(v4), false),
     (5, Step::Fn(v5), false),
+    (6, Step::Fn(v6), false),
 ];
 
 pub fn target_version() -> i64 {
@@ -201,6 +219,7 @@ fn add_column(c: &Connection, table: &str, column: &str, decl: &str) -> rusqlite
 fn v1(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(SCHEMA)?;
     c.execute_batch(V4_SCHEMA)?;
+    c.execute_batch(V6_SCHEMA)?;
     for (table, column, decl) in [
         ("jobs", "thread_id", "INTEGER"),
         ("actions", "creative_job_id", "INTEGER"),
@@ -231,6 +250,7 @@ fn v1(c: &Connection) -> rusqlite::Result<()> {
         ("issues", "opportunity_id", "INTEGER"),
         ("opportunities", "issue_id", "INTEGER"),
         ("autopilots", "project_id", "INTEGER"),
+        ("agents", "squad_id", "INTEGER REFERENCES squads(id) ON DELETE SET NULL"),
     ] {
         add_column(c, table, column, decl)?;
     }
@@ -300,6 +320,12 @@ fn v3(c: &Connection) -> rusqlite::Result<()> {
         add_column(c, table, column, decl)?;
     }
     Ok(())
+}
+
+/// v6: squads, the agents' squad link and the local member roster (schema only; also in v1).
+fn v6(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(V6_SCHEMA)?;
+    add_column(c, "agents", "squad_id", "INTEGER REFERENCES squads(id) ON DELETE SET NULL")
 }
 
 /// v5: a due-time lower bound and the brief fingerprint captured when a run is scheduled.
@@ -649,11 +675,13 @@ pub struct Agent {
     pub profile: String,
     pub private_context: i64,
     pub builtin: i64,
+    /// v6 squads: the agent's squad, when it is in one.
+    pub squad_id: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-pub const AGENT_COLS: &str = "id,slug,name,emoji,instructions,model,effort,skills,profile,private_context,builtin,created_at,updated_at";
+pub const AGENT_COLS: &str = "id,slug,name,emoji,instructions,model,effort,skills,profile,private_context,builtin,squad_id,created_at,updated_at";
 
 pub fn row_agent(r: &rusqlite::Row) -> rusqlite::Result<Agent> {
     Ok(Agent {
@@ -668,8 +696,9 @@ pub fn row_agent(r: &rusqlite::Row) -> rusqlite::Result<Agent> {
         profile: r.get(8)?,
         private_context: r.get(9)?,
         builtin: r.get(10)?,
-        created_at: r.get(11)?,
-        updated_at: r.get(12)?,
+        squad_id: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
     })
 }
 
@@ -980,6 +1009,32 @@ mod tests {
             assert_eq!(n, 1, "{t} exists after v4");
         }
         assert!(!dir.join("backups").exists(), "v4 is additive: no backup");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v6_adds_squads_members_and_the_agent_link_to_a_v5_file() {
+        let dir = std::env::temp_dir().join(format!("posd-v6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("posd.db");
+        {
+            let c = open_owner(&p).unwrap();
+            c.execute_batch("DROP TABLE members; DROP TABLE squads; ALTER TABLE agents DROP COLUMN squad_id; PRAGMA user_version=5;").unwrap();
+        }
+        let c = open_owner(&p).unwrap();
+        assert_eq!(schema_version(&c), (target_version(), target_version()));
+        for t in ["squads", "members"] {
+            let n: i64 = c.query_row(&format!("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='{t}'"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{t} exists after v6");
+        }
+        let has: bool = c
+            .prepare("PRAGMA table_info(agents)")
+            .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(1)).and_then(|x| x.collect::<Result<Vec<_>, _>>()))
+            .map(|cols| cols.iter().any(|x| x == "squad_id"))
+            .unwrap_or(false);
+        assert!(has, "agents.squad_id after v6");
+        assert!(!dir.join("backups").exists(), "an additive step needs no backup");
         std::fs::remove_dir_all(&dir).ok();
     }
 

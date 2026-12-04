@@ -160,6 +160,9 @@ export interface Issue {
 }
 
 /** v5 labels: a tag on issues. */
+export interface Squad { id: number; name: string; description: string; agents: number }
+export interface Member { id: number; name: string; role: string; email: string; notes: string }
+
 export interface Theme { slug: string; name: string; contrast: number }
 
 export interface Skill { slug: string; title: string; note: string; enabled: boolean; licence: string; files: number; size: number }
@@ -218,6 +221,8 @@ export interface Agent {
   profile: 'none' | 'web' | 'workspace'
   private_context: number
   builtin: number
+  /** v6 squads: the agent's squad, when it is in one. */
+  squad_id?: number | null
   available?: boolean
   reason?: string
 }

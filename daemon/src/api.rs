@@ -95,6 +95,12 @@ pub async fn serve(app: Arc<App>) {
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/{id}", put(update_agent))
         .route("/agents/{id}/delete", post(delete_agent))
+        .route("/squads", get(list_squads).post(create_squad))
+        .route("/squads/{id}", put(update_squad))
+        .route("/squads/{id}/delete", post(delete_squad))
+        .route("/members", get(list_members).post(create_member))
+        .route("/members/{id}", put(update_member))
+        .route("/members/{id}/delete", post(delete_member))
         .route("/skills", get(list_skills).post(create_skill))
         .route("/skills/import", post(import_skill))
         .route("/skills/{slug}", put(set_skill))
@@ -2476,6 +2482,108 @@ fn enabled_skills(data: &std::path::Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+async fn list_squads(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    Ok(Json(json!(crate::squads::list(&c).map_err(err)?)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SquadBody {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+async fn create_squad(State(app): S, Json(b): Json<SquadBody>) -> R {
+    let id = {
+        let c = app.db.lock().unwrap();
+        crate::squads::create(&c, &b.name, b.description.as_deref().unwrap_or("")).map_err(conflict)?
+    };
+    app.notify();
+    Ok(Json(json!({"id": id})))
+}
+
+async fn update_squad(State(app): S, Path(id): Path<i64>, Json(b): Json<SquadBody>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        crate::squads::update(&c, id, Some(&b.name), b.description.as_deref()).map_err(conflict)?;
+    }
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn delete_squad(State(app): S, Path(id): Path<i64>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        crate::squads::delete(&c, id).map_err(conflict)?;
+    }
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+/// A squad id on an agent: absent = unchanged, null = none, a number must exist.
+fn apply_squad(c: &rusqlite::Connection, id: i64, v: &Value) -> Result<(), (StatusCode, String)> {
+    let squad = match v.get("squad_id") {
+        None => return Ok(()),
+        Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.as_i64().ok_or(bad("squad_id must be a number"))?),
+        Some(_) => return Err(bad("squad_id must be a number or null")),
+    };
+    if let Some(s) = squad {
+        let n: i64 = c.query_row("SELECT count(*) FROM squads WHERE id=?1", [s], |r| r.get(0)).unwrap_or(0);
+        if n == 0 {
+            return Err((StatusCode::NOT_FOUND, "no such squad".to_string()));
+        }
+    }
+    c.execute("UPDATE agents SET squad_id=?1 WHERE id=?2", params![squad, id]).map_err(err)?;
+    Ok(())
+}
+
+async fn list_members(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    Ok(Json(json!(crate::members::list(&c).map_err(err)?)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberBody {
+    name: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    notes: String,
+}
+
+async fn create_member(State(app): S, Json(b): Json<MemberBody>) -> R {
+    let id = {
+        let c = app.db.lock().unwrap();
+        crate::members::create(&c, &b.name, &b.role, &b.email, &b.notes).map_err(conflict)?
+    };
+    app.notify();
+    Ok(Json(json!({"id": id})))
+}
+
+async fn update_member(State(app): S, Path(id): Path<i64>, Json(b): Json<MemberBody>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        crate::members::update(&c, id, Some(&b.name), Some(&b.role), Some(&b.email), Some(&b.notes)).map_err(conflict)?;
+    }
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn delete_member(State(app): S, Path(id): Path<i64>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        crate::members::delete(&c, id).map_err(conflict)?;
+    }
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
 async fn create_agent(State(app): S, Json(v): Json<Value>) -> R {
     let (slug, name, emoji, instructions, model, effort, skills, profile, private) = agent_fields(&app, &v, None).await?;
     let id = {
@@ -2489,7 +2597,9 @@ async fn create_agent(State(app): S, Json(v): Json<Value>) -> R {
             params![slug, name, emoji, instructions, model, effort, serde_json::to_string(&skills).unwrap(), profile, private as i64, db::now()],
         )
         .map_err(err)?;
-        c.last_insert_rowid()
+        let id = c.last_insert_rowid();
+        apply_squad(&c, id, &v)?;
+        id
     };
     app.notify();
     Ok(Json(json!({"id": id})))
@@ -2519,6 +2629,7 @@ async fn update_agent(State(app): S, Path(id): Path<i64>, Json(v): Json<Value>) 
             params![slug, name, emoji, instructions, model, effort, serde_json::to_string(&skills).unwrap(), profile, private as i64, db::now(), id],
         )
         .map_err(err)?;
+        apply_squad(&c, id, &v)?;
     }
     app.notify();
     Ok(Json(json!({"ok": true})))

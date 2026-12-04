@@ -1,7 +1,9 @@
 # v5 phase 3: Skills, Themes, Squads and Members
 
-* **Status:** Skills and Themes built 2026-12-04 (`cargo test` 105, `npm run e2e` 32); Squads and
-  Members were reviewed but not built (they need migration v6 — the draft's v7 was wrong).
+* **Status:** Built 2026-12-05. Both reviews resolved; the migration is **v6** (the draft's v7 was
+  wrong), the schema is one `V6_SCHEMA` const executed by v1 and v6, and the reviewed fixes are in
+  (validated slugs, bounded/symlink-safe imports that land disabled, strict CSS allowlist, no
+  `href` email). `cargo test` 108, `npm run e2e` 33.
 * **Why:** the remaining roadmap surfaces. Skills are readable today but cannot be created,
   imported or switched from the UI. Themes stop at the system media query. Team has agents but no
   groups and no people roster.
