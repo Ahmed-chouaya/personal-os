@@ -62,6 +62,9 @@ pub struct App {
     pub steps: broadcast::Sender<(i64, serde_json::Value)>,
     /// The workspace sandbox canary (v5 §6); `ok` starts true until a check proves otherwise.
     pub canary: Mutex<Canary>,
+    /// v5 desktop: the per-install API token. `X-POS` must equal it (not the old constant "1"),
+    /// so another local process cannot impersonate the dashboard.
+    pub token: String,
 }
 
 impl App {
@@ -102,6 +105,32 @@ impl App {
         let s = db::setting(c, "projects_root");
         if s.trim().is_empty() { home().join("Projects") } else { PathBuf::from(s.trim()) }
     }
+}
+
+/// The API token: 32 random hex characters in a 0600 file in the data folder. Stable across
+/// restarts; the dashboard learns it from the served index page and the desktop shell reads it.
+pub fn api_token(data: &Path) -> String {
+    use std::io::Read;
+    let path = data.join("api-token");
+    if let Ok(md) = std::fs::symlink_metadata(&path) {
+        if md.file_type().is_file() && !md.file_type().is_symlink() {
+            if let Ok(t) = std::fs::read_to_string(&path) {
+                let t = t.trim().to_string();
+                if t.len() >= 16 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return t;
+                }
+            }
+        }
+    }
+    let mut buf = [0u8; 32];
+    let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)).is_ok();
+    let token: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    let token = if ok { token } else { format!("{:x}", chrono::Utc::now().timestamp().rotate_left(3)) };
+    let tmp = data.join("api-token.tmp");
+    let _ = std::fs::write(&tmp, &token);
+    let _ = std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    let _ = std::fs::rename(&tmp, &path);
+    token
 }
 
 fn home() -> PathBuf {
@@ -181,7 +210,8 @@ async fn serve(data: PathBuf) {
     // claude_path is config-only (env), never writable through the API.
     let claude = std::env::var("POS_CLAUDE").unwrap_or_else(|_| "claude".into());
     let db_path = data.join("posd.db");
-    let app = Arc::new(App { db: Arc::new(Mutex::new(c)), data, changed: broadcast::channel(64).0, running: Mutex::new(None), claude, db_path, deltas: broadcast::channel(1024).0, models: tokio::sync::Mutex::new(None), opencode: models::opencode_bin(), steps: broadcast::channel(256).0, canary: Mutex::new(Canary { version: None, ok: true, reason: String::new() }) });
+    let token = api_token(&data);
+    let app = Arc::new(App { db: Arc::new(Mutex::new(c)), data, changed: broadcast::channel(64).0, running: Mutex::new(None), claude, db_path, deltas: broadcast::channel(1024).0, models: tokio::sync::Mutex::new(None), opencode: models::opencode_bin(), steps: broadcast::channel(256).0, canary: Mutex::new(Canary { version: None, ok: true, reason: String::new() }), token });
     tokio::spawn(worker(app.clone()));
     // POS_SCHEDULER=off: no auto jobs at all (isolated test daemons; schedules are also settable per kind).
     if std::env::var("POS_SCHEDULER").as_deref() != Ok("off") {

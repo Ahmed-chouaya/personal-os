@@ -1,0 +1,8 @@
+{
+  "name": "personal-os-desktop",
+  "private": true,
+  "scripts": {
+    "desktop:dev": "cargo run --manifest-path src-tauri/Cargo.toml",
+    "desktop:build": "cargo build --release --manifest-path src-tauri/Cargo.toml"
+  }
+}

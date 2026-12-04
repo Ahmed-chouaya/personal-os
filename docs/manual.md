@@ -147,6 +147,13 @@ The left rail switches pages. Most pages have a list column, a main view, and so
 | Innovation | New ideas |
 | Business and growth | Research topics |
 
+## Desktop app
+
+- **Install it for your user:** `scripts/install-desktop.sh` (builds the Tauri window, copies it to `~/.local/bin/personal-os-desktop`, adds an icon and a menu entry; no root). The daemon stays the systemd user service.
+- It is a window over the daemon at `127.0.0.1:7878`. It never starts a second daemon and closing it never stops the service. If it says **Personal OS isn't running**, run `systemctl --user start posd` and press **Retry**; if it still fails, read `~/.local/share/personal-os/last-error` and `journalctl --user -u posd`.
+- Downloads (deliverables, creatives) go to your Downloads folder. Account **Connect** cannot open a browser tab from the desktop shell: the sign-in link appears as text; copy it into a browser, finish there, then press Check again. Everything else is the same dashboard.
+- The API uses a per-install token in `~/.local/share/personal-os/api-token` (0600). The browser dashboard gets it from the page; other programs cannot call the API just by sending `X-POS: 1` any more.
+
 ## Backups and restore
 
 - Before any update that changes the database, the daemon writes a copy to the data folder's `backups/` (private files, the three newest kept). The data folder, the database and its WAL are readable only by you.

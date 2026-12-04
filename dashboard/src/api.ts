@@ -1,8 +1,10 @@
-// Every API call carries X-POS: the daemon rejects requests without it (blocks other sites and agents).
+// The daemon injects a per-install token into the served page; every API call carries it as X-POS.
+// (Older builds used the constant "1"; a local process can no longer pretend to be the dashboard.)
+export const apiToken = () => document.querySelector<HTMLMetaElement>('meta[name="pos-token"]')?.content ?? ''
 export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const res = await fetch(`/api${path}`, {
     method,
-    headers: { 'X-POS': '1', 'Content-Type': 'application/json' },
+    headers: { 'X-POS': apiToken(), 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!res.ok) throw new Error((await res.text()) || res.statusText)

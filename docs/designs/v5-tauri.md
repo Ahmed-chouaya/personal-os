@@ -1,7 +1,8 @@
 # v5 desktop: the Tauri 2 shell
 
-* **Status:** Draft; two fresh reviewers will critique it before build. The author's blanket go
-  covers the build.
+* **Status:** Built and verified 2026-12-05 (both reviews resolved below). `cargo test` 109 in
+  `daemon/`, 2 in `src-tauri/`, `npm run e2e` 34. The window loads the live dashboard and the
+  daemon-down error page + Retry under Xvfb (page-load log + screenshots).
 * **Why:** the concepts brief defers Tauri until the workflows exist: "the daemon serves the React
   app in v1a and Tauri wraps it later". Everything it needs is now in place. This is the packaging
   layer, not a rewrite.
@@ -14,12 +15,14 @@ source of truth. The fixed constraints already say the daemon runs without the d
 its closure and starts after reboot; a sidecar daemon would die with the app and could run a second
 migration on the same file.
 
-* Port: `POS_PORT` (as the service reads it) or `7878`.
+* Port: the app's own `POS_PORT` (trimmed, 1..=65535) else **7878**, the installed service's
+  default. The error page names the URL tried; a changed unit port is documented as a manual edit.
 * At startup the app probes `GET /api/status` with `X-POS: 1` and the exact `Host`.
 * **Reachable:** open `http://127.0.0.1:<port>/` in the window.
 * **Not reachable:** show a local page: "Personal OS isn't running", the exact command
-  `systemctl --user start posd`, the data-folder hint, and **Retry**. No auto-start, no privilege
-  escalation, no systemctl call from the app.
+  `systemctl --user start posd`, the URL tried, `<data>/last-error` when present, and **Retry**
+  (an argument-free command that re-probes and navigates). No auto-start, no privilege escalation.No
+  systemctl call from the app.
 * The service remains installed by `scripts/install.sh`; the desktop package only adds a window.
 
 ## The shell
@@ -34,6 +37,13 @@ migration on the same file.
   (one command) and navigates the window; if the probe fails again, it stays.
 * No tray, no updater, no single-instance plugin in this slice (documented). Multiple windows are
   harmless; the daemon is the shared state.
+* `src-tauri` is a **standalone crate** (no root Cargo workspace): `scripts/install.sh` keeps using
+  `daemon/target/release/posd`. Root `package.json` scripts use `cargo` directly (no CLI needed):
+  `npm run desktop:dev` and `desktop:build`.
+* Window policy: `windows: []` plus exactly one `main` built in `setup`; `devtools: false`;
+  `assetProtocol.enable: false`; `on_new_window` **denies** (Connect shows its link as text);
+  downloads are redirected to the XDG Downloads directory. `frontendDist` is the local `shell/`
+  directory — **never a URL** (a URL there would make the daemon page a local origin).
 * Dev: `npm run desktop:dev` (uses the installed service); build:
   `npm run desktop:build` → Linux packages (deb/rpm/AppImage; only Linux is verified here).
 * Bundle icons generated once from a simple mark (`tauri icon`), committed under `src-tauri/icons`.
@@ -42,15 +52,19 @@ migration on the same file.
 
 ## Security boundaries
 
-* **No Tauri IPC exposed to the daemon page.** The window loads a remote (localhost) origin; the
-  app registers **no commands, no plugins and no capabilities for that origin**
-  (`withGlobalTauri: false`). A compromised dashboard page cannot ask the shell to run anything.
+* **No Tauri IPC exposed to the daemon page.** The window loads a remote (localhost) origin, and
+  **no capability may contain `remote`** (one local-only capability for `main`); with Tauri
+  **>= 2.11.1** remote origins are ACL-checked, so every command — including `retry` — rejects
+  there. `withGlobalTauri: true` is only for the bundled error page's Retry; the boundary is the
+  ACL, not the missing global.
 * **Navigation allowlist:** the shell intercepts `on_navigation` and allows only the daemon origin
   (`http://127.0.0.1:<port>`) and the bundled error page; everything else is denied, including
   `tauri://` shortcuts and external links. Links in the dashboard that point elsewhere are left
   inert (the author copies them) rather than opened by a privileged shell.
-* The daemon's existing `Host` + `X-POS` guard and CSP remain the API boundary; the shell adds no
-  header, no proxy and no CORS change.
+* The daemon's `Host` guard stays, and the API now requires a **per-install token** in
+  `<data>/api-token` (0600) sent as `X-POS`; the dashboard learns it from a meta tag injected into
+  the served index and the shell reads the file. The old constant `X-POS: 1` is dead, so another
+  local process cannot impersonate the dashboard. The shell adds no proxy and no CORS change.
 * No credentials, keys or env are read by the shell beyond `POS_PORT`/`POS_DATA_DIR` for the error
   hint. The window never evaluates remote JS with shell privileges.
 * Release builds keep devtools off; debug builds may keep them.
@@ -66,6 +80,21 @@ migration on the same file.
 | a link to another origin | denied (no external window) |
 | a second app launch | a second window, same service |
 | the webview cannot start | the app exits with the WebKit error on stderr |
+
+## Resolved review findings
+
+* Start-up authenticity: the per-install token above; the probe also requires the daemon's own
+  `"schema"` marker, so another service on the port is not accepted.
+* Navigation is an **exact parsed origin** (`http` + `127.0.0.1` + the port), stateful (the daemon
+  page may not navigate to the local error page); hostile userinfo/scheme/host cases are tested.
+* `umask(0o077)` before Tauri (the webview cache holds private context), proxy env cleared,
+  `tauri >= 2.11.1`, no capabilities with `remote`, no `on_new_window` allowance, no asset
+  protocol, devtools off.
+* The error page is static; diagnostics (`url`, `last_error`) are read via one local-only command,
+  and Retry takes no arguments.
+* Verification is honest: package/binary build, page-load URL under Xvfb against a real daemon,
+  and the error page + a Retry click that loads the daemon (both shown by the log/screenshots).
+  Pixels are checked with one screenshot, not asserted in the daemon suite.
 
 ## Tests
 

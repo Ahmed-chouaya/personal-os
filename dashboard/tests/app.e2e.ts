@@ -4,8 +4,19 @@ import { describe, expect } from 'e2e'
 // Deterministic checks only (no model calls). One daemon serves the whole run, so the group is serial:
 // the empty state is checked first, then data is created through the real API and the real UI.
 
+const TOKENS = new Map<string, string>()
+/** The daemon injects a per-install token into the page; tests read it once per daemon. */
+async function token(base: string): Promise<string> {
+  let t = TOKENS.get(base)
+  if (!t) {
+    const html = await (await fetch(base)).text()
+    t = html.match(/name="pos-token" content="([^"]+)"/)?.[1] ?? ''
+    TOKENS.set(base, t)
+  }
+  return t
+}
 async function call(base: string, path: string, method = 'GET', body?: unknown) {
-  const r = await fetch(`${base}/api${path}`, { method, headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
+  const r = await fetch(`${base}/api${path}`, { method, headers: { 'X-POS': await token(base), 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
   if (!r.ok) throw new Error(`${method} ${path}: ${r.status} ${await r.text()}`)
   return r.json()
 }
@@ -216,7 +227,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await screen.getByLabel('Message').fill('Hello from OpenCode')
     await browser.keyboard.press('Enter')
     await expect(screen.getByText('OpenCode got: model=testprov/test-free#high agent=posd-chat deny=yes web=no read=no files=0')).toBeVisible()
-    const r = await fetch(`${app.baseUrl}/api/chat`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ thread_id: t.id, text: 'x', model: 'testprov/not-real' }) })
+    const r = await fetch(`${app.baseUrl}/api/chat`, { method: 'POST', headers: { 'X-POS': await token(app.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ thread_id: t.id, text: 'x', model: 'testprov/not-real' }) })
     expect(r.status).toBe(400) // only discovered models run
   })
 
@@ -253,7 +264,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
     expect(tainted.issue.private).toBe(1)
     expect(tainted.deliverables.length).toBe(0)
     // A workspace agent is refused on the private issue...
-    const refused = await fetch(`${app.baseUrl}/api/issues/${r.id}`, { method: 'PUT', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ assignee: studio.id }) })
+    const refused = await fetch(`${app.baseUrl}/api/issues/${r.id}`, { method: 'PUT', headers: { 'X-POS': await token(app.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ assignee: studio.id }) })
     expect(refused.status).toBe(409)
     // ...and the copy runs with the Studio and produces a file.
     const dup = await call(app.baseUrl, `/issues/${r.id}/duplicate`, 'POST', { assignee: studio.id })
@@ -270,7 +281,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
     const r = await call(app.baseUrl, '/issues', 'POST', { title: 'Promo video', description: 'VIDEO: a promo for Forge.', assignee: studio.id })
     const d = await until(async () => (await call(app.baseUrl, `/issues/${r.id}`)).deliverables?.find((x: { mime: string }) => x.mime === 'video/mp4'), 'the studio video')
     // Video is LinkedIn-only.
-    const refused = await fetch(`${app.baseUrl}/api/actions`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ platform: 'x', text: 'nope', run_at: Math.floor(Date.now() / 1000), deliverable_id: d.id, kind: 'video' }) })
+    const refused = await fetch(`${app.baseUrl}/api/actions`, { method: 'POST', headers: { 'X-POS': await token(app.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ platform: 'x', text: 'nope', run_at: Math.floor(Date.now() / 1000), deliverable_id: d.id, kind: 'video' }) })
     expect(refused.status).toBe(400)
     const a = await call(app.baseUrl, '/actions', 'POST', { platform: 'linkedin', text: 'A promo for Forge.', run_at: Math.floor(Date.now() / 1000), deliverable_id: d.id, kind: 'video' })
     const done = await until(async () => (await call(app.baseUrl, '/actions')).find((x: { id: number; state: string }) => x.id === a.id && x.state === 'done'), 'the video post to finish', 45_000)
@@ -307,7 +318,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
     const created = await call(app.baseUrl, '/projects', 'POST', { name: 'Hello', slug: 'hello', source: `${settings.projects_root}/hello` })
     const p = await until(async () => (await call(app.baseUrl, '/projects')).find((x: { id: number }) => x.id === created.id), 'the project')
     expect(p.kind).toBe('local')
-    const dup = await fetch(`${app.baseUrl}/api/projects`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Hello', slug: 'hello', source: `${settings.projects_root}/hello` }) })
+    const dup = await fetch(`${app.baseUrl}/api/projects`, { method: 'POST', headers: { 'X-POS': await token(app.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Hello', slug: 'hello', source: `${settings.projects_root}/hello` }) })
     expect(dup.status).toBe(409)
     // A refused add shows its reason and never blanks the page.
     await app.open('/#/projects')
@@ -327,12 +338,12 @@ describe('Personal OS dashboard', { serial: true }, () => {
     expect(d.issue.status).toBe('in_review')
     expect(d.runs.at(-1).project_id).toBe(p.id)
     // A project with an open issue cannot be removed.
-    const del = await fetch(`${app.baseUrl}/api/projects/${p.id}/delete`, { method: 'POST', headers: { 'X-POS': '1' } })
+    const del = await fetch(`${app.baseUrl}/api/projects/${p.id}/delete`, { method: 'POST', headers: { 'X-POS': await token(app.baseUrl) } })
     expect(del.status).toBe(409)
     // An opportunity promotes once, and the issue is linked.
     const o = await call(app.baseUrl, '/opportunities', 'POST', { title: 'A new partnership' })
     const promoted = await call(app.baseUrl, `/opportunities/${o.id}/promote`, 'POST')
-    const promoted2 = await fetch(`${app.baseUrl}/api/opportunities/${o.id}/promote`, { method: 'POST', headers: { 'X-POS': '1' } })
+    const promoted2 = await fetch(`${app.baseUrl}/api/opportunities/${o.id}/promote`, { method: 'POST', headers: { 'X-POS': await token(app.baseUrl) } })
     expect(promoted2.status).toBe(409)
     const opp = (await call(app.baseUrl, '/opportunities')).find((x: { id: number }) => x.id === o.id)
     expect(opp.issue_id).toBe(promoted.id)
@@ -375,7 +386,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
   test('labels, saved views, a paged board and the cursor', async ({ app, screen }) => {
     const ops = await call(app.baseUrl, '/labels', 'POST', { name: 'Ops', color: 'green' })
     const design = await call(app.baseUrl, '/labels', 'POST', { name: 'Design', color: 'purple' })
-    const dup = await fetch(`${app.baseUrl}/api/labels`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'ops' }) })
+    const dup = await fetch(`${app.baseUrl}/api/labels`, { method: 'POST', headers: { 'X-POS': await token(app.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'ops' }) })
     expect(dup.status).toBe(409)
     const r = await call(app.baseUrl, '/issues', 'POST', { title: 'Tagged task', description: 'Label me.' })
     await call(app.baseUrl, `/issues/${r.id}`, 'PUT', { labels: [ops.id, design.id] })
@@ -396,7 +407,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
     const v = await call(app.baseUrl, '/views', 'POST', { name: 'Running board', query: { status: 'todo' }, mode: 'board' })
     const views = await call(app.baseUrl, '/views')
     expect(views.find((x: { id: number }) => x.id === v.id).mode).toBe('board')
-    const bad = await fetch(`${app.baseUrl}/api/views`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Bad', query: { wat: 1 }, mode: 'list' }) })
+    const bad = await fetch(`${app.baseUrl}/api/views`, { method: 'POST', headers: { 'X-POS': await token(app.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Bad', query: { wat: 1 }, mode: 'list' }) })
     expect(bad.status).toBe(400)
     await app.open('/#/work')
     await screen.getByRole('button', { name: /Running board/ }).first().tap()
@@ -440,7 +451,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
     expect(d.issue.scheduled_job_id).toBe(s.job_id)
     expect(d.runs.find((j: { id: number }) => j.id === s.job_id).not_before).toBe(wake)
     // A past time is refused before anything is queued.
-    const bad = await fetch(`${app.baseUrl}/api/issues/${r.id}/run`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ wake_at: Math.floor(Date.now() / 1000) - 10 }) })
+    const bad = await fetch(`${app.baseUrl}/api/issues/${r.id}/run`, { method: 'POST', headers: { 'X-POS': await token(app.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ wake_at: Math.floor(Date.now() / 1000) - 10 }) })
     expect(bad.status).toBe(400)
     const after = await call(app.baseUrl, `/issues/${r.id}`)
     expect(after.issue.scheduled_job_id).toBe(s.job_id)
@@ -476,7 +487,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
     expect(imported.enabled).toBe(false)
     expect(imported.title).toBe('Imported skill')
     // A traversal is refused before touching the folder.
-    const bad = await fetch(`${app.baseUrl}/api/skills/..%2F..%2Fdelete`, { method: 'POST', headers: { 'X-POS': '1' } })
+    const bad = await fetch(`${app.baseUrl}/api/skills/..%2F..%2Fdelete`, { method: 'POST', headers: { 'X-POS': await token(app.baseUrl) } })
     expect([400, 404, 405]).toContain(bad.status)
     await call(app.baseUrl, '/status')
     await call(app.baseUrl, '/skills/imported/delete', 'POST')
@@ -485,14 +496,14 @@ describe('Personal OS dashboard', { serial: true }, () => {
 
   test('squads group agents and members are a local roster', async ({ app, screen }) => {
     const sq = await call(app.baseUrl, '/squads', 'POST', { name: 'Ops squad', description: 'Runs things' })
-    const dup = await fetch(`${app.baseUrl}/api/squads`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'ops squad' }) })
+    const dup = await fetch(`${app.baseUrl}/api/squads`, { method: 'POST', headers: { 'X-POS': await token(app.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'ops squad' }) })
     expect(dup.status).toBe(409)
     const ag = await call(app.baseUrl, '/agents', 'POST', { slug: 'squad-agent', name: 'Squad agent', profile: 'none', model: 'sonnet' })
     await call(app.baseUrl, `/agents/${ag.id}`, 'PUT', { squad_id: sq.id })
     expect((await call(app.baseUrl, '/agents')).find((a: { id: number }) => a.id === ag.id).squad_id).toBe(sq.id)
     expect((await call(app.baseUrl, '/squads')).find((s: { id: number }) => s.id === sq.id).agents).toBe(1)
     const m = await call(app.baseUrl, '/members', 'POST', { name: 'Ada Lovelace', role: 'Engineer', email: 'ada@example.com', notes: 'Likes compilers' })
-    const bad = await fetch(`${app.baseUrl}/api/members`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Bob', email: 'javascript:alert(1)' }) })
+    const bad = await fetch(`${app.baseUrl}/api/members`, { method: 'POST', headers: { 'X-POS': await token(app.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Bob', email: 'javascript:alert(1)' }) })
     expect(bad.status).toBe(409)
     await app.open('/#/team')
     await expect(screen.getByText('Ops squad').first()).toBeVisible()
@@ -650,7 +661,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
   })
 
   test('settings reject an unsafe or unknown model name', async ({ app }) => {
-    const put = (model: string) => fetch(`${app.baseUrl}/api/settings`, { method: 'PUT', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ model }) })
+    const put = async (model: string) => fetch(`${app.baseUrl}/api/settings`, { method: 'PUT', headers: { 'X-POS': await token(app.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ model }) })
     expect((await put('--dangerously-skip-permissions')).status).toBe(400)
     expect((await put('testprov/not-real')).status).toBe(400) // OpenCode ids must be discovered
     expect((await put('sonnet')).status).toBe(200)
@@ -661,7 +672,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await app.open('/#/settings/accounts')
     await expect(screen.getByText('Get my info')).toBeVisible()
     await expect(screen.getByText('Delete post')).toBeHidden() // destructive actions are not even listed
-    const r = await fetch(`${app.baseUrl}/api/tools/LINKEDIN_DELETE_POST`, { method: 'PUT', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ perm: 'allowed' }) })
+    const r = await fetch(`${app.baseUrl}/api/tools/LINKEDIN_DELETE_POST`, { method: 'PUT', headers: { 'X-POS': await token(app.baseUrl), 'Content-Type': 'application/json' }, body: JSON.stringify({ perm: 'allowed' }) })
     expect(r.status).toBe(400)
   })
 })

@@ -29,8 +29,27 @@ fn bad(m: &str) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, m.to_string())
 }
 
+fn dashboard_dist() -> String {
+    std::env::var("POS_DASHBOARD").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../dashboard/dist").into())
+}
+
+/// The served index carries the API token for the dashboard's own fetches.
+fn inject_token(html: &str, token: &str) -> String {
+    let meta = format!("<meta name=\"pos-token\" content=\"{token}\">");
+    match html.find("</head>") {
+        Some(i) => format!("{}{}{}", &html[..i], meta, &html[i..]),
+        None => format!("{meta}{html}"),
+    }
+}
+
+async fn index_html(State(app): S) -> Response {
+    let dist = dashboard_dist();
+    let html = std::fs::read_to_string(format!("{dist}/index.html")).unwrap_or_else(|_| "<!doctype html><title>Personal OS</title>".into());
+    ([(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"))], inject_token(&html, &app.token)).into_response()
+}
+
 pub async fn serve(app: Arc<App>) {
-    let dist = std::env::var("POS_DASHBOARD").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../dashboard/dist").into());
+    let dist = dashboard_dist();
     let api = Router::new()
         .route("/status", get(status))
         .route("/jobs", get(list_jobs).post(create_job))
@@ -109,13 +128,14 @@ pub async fn serve(app: Arc<App>) {
         .route("/ws", get(ws));
     let router = Router::new()
         .nest("/api", api)
+        .route("/", get(index_html))
         .route("/themes/{file}", get(theme_css))
         .route("/creatives/{file}", get(creative))
         .route("/attachments/{job}/{n}", get(attachment))
         .route("/comment-attachments/{cid}/{n}", get(comment_attachment))
         .route("/deliverables/{id}", get(deliverable))
         .fallback_service(ServeDir::new(&dist).fallback(ServeFile::new(format!("{dist}/index.html"))))
-        .layer(middleware::from_fn(guard))
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
         // Revalidate always, so an upgraded daemon never serves a browser an old bundle from cache.
         .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
         .with_state(app);
@@ -125,7 +145,7 @@ pub async fn serve(app: Arc<App>) {
     axum::serve(listener, router).await.expect("server");
 }
 
-fn check(req: &Request) -> Option<&'static str> {
+fn check(req: &Request, token: &str) -> Option<&'static str> {
     let p = port();
     let hosts = [format!("127.0.0.1:{p}"), format!("localhost:{p}")];
     let h = |n: header::HeaderName| req.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -133,12 +153,16 @@ fn check(req: &Request) -> Option<&'static str> {
         return Some("bad host");
     }
     let path = req.uri().path();
+    let query_token = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token="))).unwrap_or("");
     if path == "/api/ws" {
         let origins = hosts.iter().map(|h| format!("http://{h}")).collect::<Vec<_>>();
         if !origins.contains(&h(header::ORIGIN)) {
             return Some("bad origin");
         }
-    } else if path.starts_with("/api/") && req.headers().get("x-pos").and_then(|v| v.to_str().ok()) != Some("1") {
+        if query_token != token {
+            return Some("bad websocket token");
+        }
+    } else if path.starts_with("/api/") && req.headers().get("x-pos").and_then(|v| v.to_str().ok()) != Some(token) {
         return Some("missing X-POS header");
     }
     None
@@ -147,14 +171,14 @@ fn check(req: &Request) -> Option<&'static str> {
 /// Exact Host match (blocks DNS rebinding); custom header on every API call (blocks other web pages
 /// and agents' WebFetch, which cannot set headers); exact Origin on the WebSocket; strict CSP so
 /// rendered agent output cannot load remote images or scripts.
-async fn guard(req: Request, next: Next) -> Response {
-    if let Some(deny) = check(&req) {
+async fn guard(State(app): S, req: Request, next: Next) -> Response {
+    if let Some(deny) = check(&req, &app.token) {
         return (StatusCode::FORBIDDEN, deny).into_response();
     }
     let mut res = next.run(req).await;
     // A handler's own, stricter policy (studio downloads) is kept.
     res.headers_mut().entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(
-        "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+        "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'",
     ));
     res
 }
@@ -2829,12 +2853,16 @@ mod tests {
 
     #[test]
     fn guard_blocks_foreign_requests() {
-        assert_eq!(check(&req("127.0.0.1:7878", "/api/status", Some(("x-pos", "1")))), None);
-        assert_eq!(check(&req("evil.com:7878", "/api/status", Some(("x-pos", "1")))), Some("bad host"));
-        assert_eq!(check(&req("localhost:7878", "/api/status", None)), Some("missing X-POS header"));
-        assert_eq!(check(&req("localhost:7878", "/api/ws", Some(("origin", "http://evil.com")))), Some("bad origin"));
-        assert_eq!(check(&req("localhost:7878", "/api/ws", Some(("origin", "http://localhost:7878")))), None);
-        assert_eq!(check(&req("localhost:7878", "/", None)), None, "dashboard page itself needs no header");
+        let tok = "abc123";
+        assert_eq!(check(&req("127.0.0.1:7878", "/api/status", Some(("x-pos", tok))), tok), None);
+        assert_eq!(check(&req("127.0.0.1:7878", "/api/status", Some(("x-pos", "1"))), tok), Some("missing X-POS header"), "the old constant is not a token");
+        assert_eq!(check(&req("evil.com:7878", "/api/status", Some(("x-pos", tok))), tok), Some("bad host"));
+        assert_eq!(check(&req("localhost:7878", "/api/status", None), tok), Some("missing X-POS header"));
+        assert_eq!(check(&req("localhost:7878", "/api/ws", Some(("origin", "http://evil.com"))), tok), Some("bad origin"));
+        assert_eq!(check(&req("localhost:7878", "/api/ws?token=abc123", Some(("origin", "http://localhost:7878"))), tok), None);
+        assert_eq!(check(&req("localhost:7878", "/api/ws", Some(("origin", "http://localhost:7878"))), tok), Some("bad websocket token"));
+        assert_eq!(check(&req("localhost:7878", "/", None), tok), None, "dashboard page itself needs no header");
+        assert_eq!(inject_token("<head></head>", "t0k"), "<head><meta name=\"pos-token\" content=\"t0k\"></head>");
     }
 }
 

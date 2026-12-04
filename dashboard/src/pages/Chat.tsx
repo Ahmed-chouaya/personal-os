@@ -8,7 +8,7 @@ import { Shimmer } from '@/components/ai-elements/shimmer'
 import { Suggestion } from '@/components/ai-elements/suggestion'
 import { Tool, ToolContent, ToolHeader } from '@/components/ai-elements/tool'
 import { Button } from '@/components/ui/button'
-import { api, type Deliverable, type Job, type Proposal } from '../api'
+import { api, apiToken, type Deliverable, type Job, type Proposal } from '../api'
 import type { PageProps } from '../App'
 import { Deliverables, ProposalView, Notice } from '../parts'
 import { Column, Header, ListItem } from '../shell'
@@ -108,7 +108,7 @@ function ChatThread({ tid, tick, nav }: { tid: number | null; tick: number; nav:
   const opts = useRef<{ model: string; effort: string; ids: string[] }>({ model: '', effort: '', ids: [] })
   const transport = useMemo(() => new DefaultChatTransport({
     api: '/api/chat',
-    headers: { 'X-POS': '1' },
+    headers: { 'X-POS': apiToken() },
     // History lives in the daemon; send only the new message.
     prepareSendMessagesRequest: ({ messages }) => {
       const last = messages[messages.length - 1]

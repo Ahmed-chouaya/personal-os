@@ -22,10 +22,12 @@ printf '%s\n' '---' 'name: Imported skill' 'description: Made for the e2e test' 
 "$ROOT/daemon/target/debug/posd" serve &
 PID=$!
 sleep 1
+# The per-install API token lives in the served page; every request below carries it.
+TOKEN=$(curl -s "http://127.0.0.1:$1/" | sed -n 's/.*name="pos-token" content="\([^"]*\)".*/\1/p')
 # The projects folder the daemon may read.
-curl -s -X PUT -H 'X-POS: 1' -H 'Content-Type: application/json' -d "{\"projects_root\":\"$POS_PROJECTS_ROOT\"}" "http://127.0.0.1:$1/api/settings" >/dev/null || true
+curl -s -X PUT -H "X-POS: $TOKEN" -H 'Content-Type: application/json' -d "{\"projects_root\":\"$POS_PROJECTS_ROOT\"}" "http://127.0.0.1:$1/api/settings" >/dev/null || true
 # Autopilots own the schedule now; keep every one of them off during tests.
-for id in $(curl -s -H 'X-POS: 1' "http://127.0.0.1:$1/api/autopilots" | python3 -c "import json,sys; print(' '.join(str(a['id']) for a in json.load(sys.stdin)))"); do
-  curl -s -X PUT -H 'X-POS: 1' -H 'Content-Type: application/json' -d '{"enabled":false}' "http://127.0.0.1:$1/api/autopilots/$id" >/dev/null || true
+for id in $(curl -s -H "X-POS: $TOKEN" "http://127.0.0.1:$1/api/autopilots" | python3 -c "import json,sys; print(' '.join(str(a['id']) for a in json.load(sys.stdin)))"); do
+  curl -s -X PUT -H "X-POS: $TOKEN" -H 'Content-Type: application/json' -d '{"enabled":false}' "http://127.0.0.1:$1/api/autopilots/$id" >/dev/null || true
 done
 wait $PID

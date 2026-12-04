@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Bot, FileText, KeyRound, Lightbulb, MessageSquare, Play, Plus, Settings as Cog, Timer, TriangleAlert } from 'lucide-react'
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { api, ago, type Action, type Autopilot, type Job, type Proposal, type Status } from './api'
+import { api, apiToken, ago, type Action, type Autopilot, type Job, type Proposal, type Status } from './api'
 import { rankNeeds, shortcutAllowed, type Need } from './logic'
 import { itemKeys, pageActions } from './keys'
 import { Assistant, Column, GroupLabel, Header, ListItem, PAGES, Rail, SYSTEM } from './shell'
@@ -52,7 +52,7 @@ function useLive() {
   useEffect(() => {
     let ws: WebSocket | null = null, timer: number | undefined, stopped = false
     const connect = () => {
-      ws = new WebSocket(`ws://${location.host}/api/ws`)
+      ws = new WebSocket(`ws://${location.host}/api/ws?token=${encodeURIComponent(apiToken())}`)
       ws.onopen = () => { setOnline(true); setLostAt(null); setTick(t => t + 1) }
       ws.onmessage = ev => {
         // v5 §3: a run's steps stream in as {"type":"run","job_id","steps"}; merge by step id.

@@ -5,7 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
-import { api, ago, fmt, type Agent, type Comment, type Issue, type IssueCounts, type IssueDetail, type IssuePage, type IssueRow, type Job, type Label, type LogEvent, type Project, type SavedView, type ViewQuery } from '../api'
+import { api, apiToken, ago, fmt, type Agent, type Comment, type Issue, type IssueCounts, type IssueDetail, type IssuePage, type IssueRow, type Job, type Label, type LogEvent, type Project, type SavedView, type ViewQuery } from '../api'
 import { Deliverables } from '../parts'
 import type { PageProps } from '../App'
 import { Column, GroupLabel, Header, ListItem } from '../shell'
@@ -292,7 +292,7 @@ function IssueView({ id, tick, runSteps, agents, projects, labels, nav }: { id: 
       const row = { name: f.name, status: 'uploading' as const }
       setFiles(fs => [...fs, row])
       try {
-        const r = await fetch(`/api/uploads?name=${encodeURIComponent(f.name)}`, { method: 'POST', headers: { 'X-POS': '1' }, body: f })
+        const r = await fetch(`/api/uploads?name=${encodeURIComponent(f.name)}`, { method: 'POST', headers: { 'X-POS': apiToken() }, body: f })
         if (!r.ok) throw new Error(await r.text())
         const v = await r.json()
         setFiles(fs => fs.map(x => (x === row ? { ...x, id: v.id, status: 'ready' } : x)))

@@ -1,0 +1,19 @@
+[package]
+name = "personal-os-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "A window over the running Personal OS service"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2.11.1", features = [] }
+serde_json = "1"
+libc = "0.2"
+
+# The machine has ~1 GB free at times; Tauri's default release LTO/parallel codegen gets OOM-killed.
+[profile.release]
+lto = false
+codegen-units = 16
+incremental = false

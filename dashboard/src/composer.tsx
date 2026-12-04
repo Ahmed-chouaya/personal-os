@@ -3,6 +3,7 @@ import { ArrowUp, FileText, Image as ImageIcon, Loader2, Paperclip, Square, X } 
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { friendlyError } from './ui'
+import { apiToken } from './api'
 import { ModelPicker, type Catalog } from './model-picker'
 
 export interface Attached { key: string; name: string; kind: string; size: number; preview?: string; id?: string; status: 'uploading' | 'ready' | 'error'; error?: string }
@@ -12,7 +13,7 @@ const kb = (n: number) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `
 
 /** Uploads one file; the daemon decides its real type from the bytes and refuses anything else. */
 async function upload(f: File): Promise<{ id: string; kind: string }> {
-  const r = await fetch(`/api/uploads?name=${encodeURIComponent(f.name)}`, { method: 'POST', headers: { 'X-POS': '1' }, body: f })
+  const r = await fetch(`/api/uploads?name=${encodeURIComponent(f.name)}`, { method: 'POST', headers: { 'X-POS': apiToken() }, body: f })
   if (!r.ok) throw new Error((await r.text()) || `upload failed (${r.status})`)
   return r.json()
 }

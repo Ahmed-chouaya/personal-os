@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Personal OS</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0a0a0a; color: #ededed;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+    main { max-width: 34rem; padding: 2rem; }
+    h1 { margin: 0 0 .5rem; font-size: 1.4rem; font-weight: 600; }
+    p { line-height: 1.6; color: #a1a1a1; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; color: #ededed; }
+    pre { background: #171717; border: 1px solid #262626; border-radius: .6rem; padding: .8rem 1rem; overflow: auto; }
+    button { margin-top: .75rem; background: #ededed; color: #0a0a0a; border: 0; border-radius: .5rem; padding: .55rem .9rem; font-weight: 600; cursor: pointer; }
+    button[disabled] { opacity: .5; cursor: default; }
+    .err { color: #ff8a80; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Personal OS isn’t running</h1>
+    <p>The desktop app is a window over the daemon; the daemon must be running. Start it, then try again.</p>
+    <pre>systemctl --user start posd</pre>
+    <p>The daemon runs as your user and is installed by the repository’s <code>scripts/install.sh</code>. Closing this window never stops it.</p>
+    <button id="retry" type="button">Retry</button>
+    <p id="status" role="status"></p>
+    <p id="error" class="err"></p>
+  </main>
+  <script src="retry.js"></script>
+</body>
+</html>
