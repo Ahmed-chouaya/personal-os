@@ -288,6 +288,28 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await expect(screen.getByRole('link', { name: 'test.png' }).first()).toBeVisible()
   })
 
+  test('a chief run taints its issue; copying it for the studio runs with tools', async ({ app }) => {
+    await call(app.baseUrl, '/settings', 'PUT', { model: 'sonnet' })
+    const agents = await call(app.baseUrl, '/agents')
+    const chief = agents.find((a: { slug: string }) => a.slug === 'chief')
+    const studio = agents.find((a: { slug: string }) => a.slug === 'studio')
+    const r = await call(app.baseUrl, '/issues', 'POST', { title: 'Plan a reel', description: 'Plan it only.', assignee: chief.id })
+    await until(async () => (await call(app.baseUrl, `/issues/${r.id}`)).issue.status === 'in_review', 'the chief run')
+    const tainted = await call(app.baseUrl, `/issues/${r.id}`)
+    expect(tainted.issue.private).toBe(1)
+    expect(tainted.deliverables.length).toBe(0)
+    // A workspace agent is refused on the private issue...
+    const refused = await fetch(`${app.baseUrl}/api/issues/${r.id}`, { method: 'PUT', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ assignee: studio.id }) })
+    expect(refused.status).toBe(409)
+    // ...and the copy runs with the Studio and produces a file.
+    const dup = await call(app.baseUrl, `/issues/${r.id}/duplicate`, 'POST', { assignee: studio.id })
+    const d = await until(async () => {
+      const d = await call(app.baseUrl, `/issues/${dup.id}`)
+      return d.issue.status === 'in_review' && d.deliverables.length === 1 && d
+    }, 'the studio copy to finish')
+    expect(d.issue.private).toBe(0)
+  })
+
   test('a studio video becomes a LinkedIn video post, and only for LinkedIn', async ({ app, screen }) => {
     const t = await call(app.baseUrl, '/threads', 'POST', {})
     await call(app.baseUrl, `/threads/${t.id}/messages`, 'POST', { text: 'MAKE_A_VIDEO promo for Forge' })

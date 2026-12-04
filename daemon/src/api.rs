@@ -68,6 +68,7 @@ pub async fn serve(app: Arc<App>) {
         .route("/issues/{id}", get(issue_detail).put(update_issue))
         .route("/issues/{id}/run", post(run_issue))
         .route("/issues/{id}/comments", post(add_issue_comment))
+        .route("/issues/{id}/duplicate", post(duplicate_issue))
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/{id}", put(update_agent))
         .route("/agents/{id}/delete", post(delete_agent))
@@ -1430,6 +1431,40 @@ async fn run_issue(State(app): S, Path(id): Path<i64>) -> R {
     };
     app.notify();
     Ok(Json(json!({"job_id": job_id})))
+}
+
+#[derive(Deserialize)]
+struct DuplicateIssue {
+    #[serde(default)]
+    assignee: Option<i64>,
+}
+
+/// A private issue can never reach a workspace agent (v5 §2.5). The way out is a fresh issue with
+/// the same brief: this copies the text, drops the private flag, and optionally runs an agent now.
+async fn duplicate_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
+    let v: Value = if body.iter().all(|b| b.is_ascii_whitespace()) { json!({}) } else { serde_json::from_slice(&body).map_err(|e| bad(&e.to_string()))? };
+    let b: DuplicateIssue = serde_json::from_value(v).map_err(|e| bad(&e.to_string()))?;
+    let (new, job) = {
+        let c = app.db.lock().unwrap();
+        let issue = issue_or_404(&c, id)?;
+        if let Some(a) = b.assignee {
+            db::get_agent(&c, a).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))?;
+        }
+        c.execute(
+            "INSERT INTO issues(title,description,status,priority,assignee_agent,thread_id,created_at,updated_at) VALUES(?1,?2,'todo',?3,?4,?5,?6,?6)",
+            params![format!("{} (copy)", issue.title), issue.description, issue.priority, b.assignee, issue.thread_id, db::now()],
+        )
+        .map_err(err)?;
+        let new = c.last_insert_rowid();
+        db::issue_event(&c, new, None, "created", &format!("copy of {}", issue.key));
+        let job = match b.assignee {
+            Some(_) => Some(issues::enqueue_run(&c, new, "user").map_err(conflict)?),
+            None => None,
+        };
+        (new, job)
+    };
+    app.notify();
+    Ok(Json(json!({"id": new, "job_id": job})))
 }
 
 #[derive(Deserialize)]

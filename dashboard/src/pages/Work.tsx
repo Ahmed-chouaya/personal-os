@@ -140,6 +140,15 @@ function IssueView({ id, tick, runSteps, agents, nav }: { id: number; tick: numb
         </div>
         <h2 className="mt-1 text-2xl font-semibold tracking-tight text-balance">{issue.title}</h2>
         {issue.description && <p className="mt-2 whitespace-pre-wrap text-[15px] leading-7 text-foreground/90">{issue.description}</p>}
+        {issue.private === 1 && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-needs/30 bg-needs/10 px-3 py-2 text-sm text-needs">
+            <span>This issue is private: a workspace agent (the Studio) cannot take it. Copy the brief into a fresh issue to run it.</span>
+            <Button size="sm" variant="outline" onClick={() => {
+              const studio = agents.find(a => a.profile === 'workspace' && a.available !== false)
+              act(() => api<{ id: number }>(`/issues/${id}/duplicate`, 'POST', { assignee: studio?.id ?? null }).then(r => nav(`work/${r.id}`)))
+            }}>Copy for the Studio</Button>
+          </div>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center gap-2">

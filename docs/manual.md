@@ -11,7 +11,8 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - **New issue:** a title, a brief the agent reads, and who it is for. Assigning an agent starts a run immediately.
   - **Issue page:** description, status, assignee and priority (changing any of them is one click), **Run**, the cost of its runs so far, and the activity: your comments, each run with its live steps and the agent's reply, the files it wrote, and status changes.
   - **Comments** reach the next run, with up to 4 attachments each (images, PDFs, text and video), the newest 20 files in total.
-  - An issue whose private-context agent ran becomes **private** for good; a workspace agent can never be assigned to it then.
+  - An issue whose private-context agent (the Chief of staff) ran becomes **private** for good; a workspace agent can never be assigned to it then. The issue page offers **Copy for the Studio**, which opens a fresh untainted issue with the same brief and starts the Studio on it.
+  - The chat picks the agent: a workspace agent for anything that produces files, the Chief only for planning and writing, because it has no tools.
   - A finished run puts the issue **in review**; a failed one **blocks** it and offers Try again; cancelling restores the status it had.
 - **Team:** the agents.
   - Built in: the **Chief of staff** (no tools, private context) and the **Studio** (workspace: shell, skills and files in a sandbox). Their slug, profile and private flag are fixed; their instructions and model are yours.
