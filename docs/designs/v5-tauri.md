@@ -17,7 +17,7 @@ migration on the same file.
 
 * Port: the app's own `POS_PORT` (trimmed, 1..=65535) else **7878**, the installed service's
   default. The error page names the URL tried; a changed unit port is documented as a manual edit.
-* At startup the app probes `GET /api/status` with `X-POS: 1` and the exact `Host`.
+* At startup the app probes `GET /api/status` with the token from `<data>/api-token` and the exact `Host`.
 * **Reachable:** open `http://127.0.0.1:<port>/` in the window.
 * **Not reachable:** show a local page: "Personal OS isn't running", the exact command
   `systemctl --user start posd`, the URL tried, `<data>/last-error` when present, and **Retry**
