@@ -1,8 +1,7 @@
 # v5 phase 2 follow-up: versioned migration (draft 3, review-resolved)
 
-* **Status:** Draft 3: security and integration reviews resolved (§Resolutions). Needs the author's
-  go. Scope cut to the small core: version + transactional steps + refusal; a backup is
-  `VACUUM INTO` with prune-before-write, nothing more.
+* **Status:** Built 2026-12-04. Both reviews resolved (§Resolutions). `cargo test` 78, `npm run
+  e2e` 24; the author's live database migrated v0 → v2 with a 0600 backup in a 0700 folder.
 * **Why:** `db::open` replays unguarded `ALTER`s and three data mutations on **every** connection.
   Projects/labels/views will rewrite rows; a half-applied rewrite must be impossible.
 
