@@ -5,13 +5,13 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { toast } from 'sonner'
 import { Textarea } from '@/components/ui/textarea'
-import { api, type Agent, type Autopilot, type Project, type Tool } from '../api'
+import { api, type Agent, type Autopilot, type Label, type Project, type Tool } from '../api'
 import type { PageProps } from '../App'
 import type { Catalog } from '../model-picker'
 import { appName, Column, Header, ListItem } from '../shell'
 import { Act, Dot, Section, Segmented, useFetch, useOnline } from '../ui'
 
-const SECTIONS = [['general', 'General'], ['schedules', 'Schedules'], ['accounts', 'Accounts and permissions'], ['goals', 'Goals and memory']] as const
+const SECTIONS = [['general', 'General'], ['schedules', 'Schedules'], ['accounts', 'Accounts and permissions'], ['goals', 'Goals and memory'], ['labels', 'Labels']] as const
 
 export default function Settings({ tick, param, status }: PageProps) {
   const sec = SECTIONS.find(([id]) => id === param)?.[0] ?? 'general'
@@ -27,6 +27,7 @@ export default function Settings({ tick, param, status }: PageProps) {
           {sec === 'schedules' && <Schedules tick={tick} topics={status?.topics ?? []} />}
           {sec === 'accounts' && <Accounts tick={tick} />}
           {sec === 'goals' && <Files />}
+          {sec === 'labels' && <Labels />}
         </div></div>
       </section>
     </>
@@ -214,4 +215,36 @@ function Files() {
       </div>
     </>
   )
+}
+
+const LABEL_COLORS = ['gray', 'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink']
+
+function Labels() {
+  const f = useFetch<Label[]>('/labels', 0)
+  const [name, setName] = useState('')
+  const [msg, setMsg] = useState('')
+  const create = () => api<{ id: number }>('/labels', 'POST', { name }).then(() => { setName(''); setMsg('Added.'); f.reload?.() }, e => setMsg(e.message))
+  const rename = (l: Label) => { const n = prompt('Label name', l.name); if (n?.trim()) api(`/labels/${l.id}`, 'PUT', { name: n.trim() }).then(() => f.reload?.(), e => setMsg(e.message)) }
+  const recolour = (l: Label, color: string) => api(`/labels/${l.id}`, 'PUT', { color }).then(() => f.reload?.(), e => setMsg(e.message))
+  const del = (l: Label) => { if (confirm(`Delete the label ${l.name}? Issues keep everything else.`)) api(`/labels/${l.id}/delete`, 'POST').then(() => f.reload?.(), e => setMsg(e.message)) }
+  return <>
+    <H2 lead="Tags on issues, for filters and saved views. Deleting a label never deletes an issue.">Labels</H2>
+    <Section f={f}>{() => <>
+      {(f.data ?? []).length === 0 && <p className="text-sm text-muted-foreground">No labels yet.</p>}
+      {(f.data ?? []).map(l => (
+        <Row key={l.id} q={l.name} hint={`${l.open_issues ?? 0} open issue${l.open_issues === 1 ? '' : 's'}`}>
+          <select aria-label={`Colour of ${l.name}`} className="h-9 rounded-md border bg-background px-2 text-sm" value={l.color} onChange={e => recolour(l, e.target.value)}>
+            {LABEL_COLORS.map(c => <option key={c} value={c}>{c}</option>)}
+          </select>
+          <Act onRun={async () => rename(l)}>Rename</Act>
+          <Act onRun={async () => del(l)}>Delete</Act>
+        </Row>
+      ))}
+      <div className="flex items-center gap-2 pt-3">
+        <Input aria-label="New label" placeholder="New label…" value={name} onChange={e => setName(e.target.value)} className="h-9 w-56" />
+        <Act variant="default" onRun={async () => create()}>Add</Act>
+        <span className="text-sm text-muted-foreground" role="status">{msg}</span>
+      </div>
+    </>}</Section>
+  </>
 }

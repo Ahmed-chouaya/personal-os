@@ -5,6 +5,7 @@ mod chat;
 mod connectors;
 mod db;
 mod issues;
+mod labels;
 mod models;
 mod ocsandbox;
 mod pos;
@@ -13,6 +14,7 @@ mod runner;
 mod sched;
 mod studio;
 mod uploads;
+mod views;
 
 use db::Db;
 use rusqlite::params;

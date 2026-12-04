@@ -5,11 +5,12 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
-import { api, ago, type Agent, type Comment, type Issue, type IssueDetail, type Job, type LogEvent, type Project } from '../api'
+import { api, ago, type Agent, type Comment, type Issue, type IssueCounts, type IssueDetail, type IssuePage, type IssueRow, type Job, type Label, type LogEvent, type Project, type SavedView, type ViewQuery } from '../api'
 import { Deliverables } from '../parts'
 import type { PageProps } from '../App'
 import { Column, GroupLabel, Header, ListItem } from '../shell'
 import { Dot, Empty, Section, friendlyError, useFetch } from '../ui'
+import { shortcutAllowed } from '../logic'
 import { toast } from 'sonner'
 
 const STATUS: Record<string, [string, 'run' | 'needs' | 'bad' | 'ok' | 'faint']> = {
@@ -22,39 +23,124 @@ const STATUS: Record<string, [string, 'run' | 'needs' | 'bad' | 'ok' | 'faint']>
 }
 const PRIORITY = ['none', 'urgent', 'high', 'medium', 'low'] as const
 
-type Filter = 'all' | 'you' | 'running' | 'inbox'
+type Builtin = 'all' | 'you' | 'running' | 'inbox'
+const BUILTINS: [Builtin, string, ViewQuery][] = [
+  ['inbox', 'Inbox', { status: 'in_review' }],
+  ['running', 'Running', { run: true }],
+  ['all', 'All issues', {}],
+  ['you', 'My issues', { assignee: 'you' }],
+]
+const BOARD: [string, string][] = [['todo', 'To do'], ['in_progress', 'In progress'], ['in_review', 'In review'], ['blocked', 'Blocked'], ['done', 'Done']]
+
+function queryParams(q: ViewQuery, extra: Record<string, string> = {}) {
+  const p = new URLSearchParams()
+  if (q.status) p.set('status', q.status)
+  if (q.assignee !== undefined) p.set('assignee', String(q.assignee))
+  if (q.label !== undefined) p.set('label', String(q.label))
+  if (q.run) p.set('run', '1')
+  if (q.q) p.set('q', q.q)
+  for (const [k, v] of Object.entries(extra)) p.set(k, v)
+  return p.toString()
+}
+
+/** Debounce daemon ticks: a streaming run should not re-run the five board queries every event. */
+function useDebounced(tick: number, ms: number) {
+  const [v, setV] = useState(tick)
+  useEffect(() => { const t = setTimeout(() => setV(tick), ms); return () => clearTimeout(t) }, [tick, ms])
+  return v
+}
 
 export default function Work({ tick, nav, param, status: _s, runSteps }: PageProps) {
-  const [filter, setFilter] = useState<Filter>('all')
-  const issues = useFetch<Issue[]>(`/issues${filter === 'you' ? '?assignee=you' : ''}`, tick)
   const agents = useFetch<Agent[]>('/agents', tick)
   const projects = useFetch<Project[]>('/projects', tick)
+  const labelsF = useFetch<Label[]>('/labels', tick)
+  const views = useFetch<SavedView[]>('/views', tick)
+  const counts = useFetch<IssueCounts>('/issues/counts', tick)
   const fromUrl = param && /^\d+$/.test(param) ? Number(param) : null
   const [sel, setSel] = useState<number | null>(fromUrl)
   const [creating, setCreating] = useState(false)
-  useEffect(() => { if (fromUrl !== null) { setSel(fromUrl); setCreating(false) } }, [fromUrl])
-  const all = issues.data ?? []
-  const inList = (i: Issue) => {
-    if (filter === 'you') return i.assignee_agent === null
-    if (filter === 'running') return i.run_state !== 'none'
-    if (filter === 'inbox') return i.status === 'in_review'
-    return true
+  const [builtin, setBuiltin] = useState<Builtin>('all')
+  const [viewId, setViewId] = useState<number | null>(null)
+  const [label, setLabel] = useState('none')
+  const [q, setQ] = useState('')
+  const [board, setBoard] = useState(false)
+  const [rows, setRows] = useState<IssueRow[]>([])
+  const [next, setNext] = useState<number | null>(null)
+  const [err, setErr] = useState('')
+  const [viewName, setViewName] = useState('')
+  const [singleKeys] = useState(() => { try { return localStorage.getItem('pos.singleKeys') !== 'off' } catch { return true } })
+  useEffect(() => { if (fromUrl !== null) { setSel(fromUrl); setCreating(false) } else { setSel(null) } }, [fromUrl])
+  const saved = views.data?.find(v => v.id === viewId)
+  const base: ViewQuery = saved?.query ?? BUILTINS.find(b => b[0] === builtin)![2]
+  const filter: ViewQuery = { ...base, ...(label !== 'none' ? { label: Number(label) } : {}), ...(q.trim() ? { q: q.trim() } : {}) }
+  const key = JSON.stringify(filter)
+  const keyRef = useRef('')
+  // One hook, always called: the board's debounced tick.
+  const boardTick = useDebounced(tick, 2000)
+
+  // Page one; on a tick keep the extra pages the author loaded, deduped by id.
+  useEffect(() => {
+    let live = true
+    const reset = keyRef.current !== key
+    keyRef.current = key
+    api<IssuePage>(`/issues?${queryParams(filter, { limit: '50' })}`)
+      .then(r => { if (!live) return; setNext(r.next); setRows(prev => {
+        if (reset) return r.items
+        const fresh = new Set(r.items.map(i => i.id))
+        return [...r.items, ...prev.filter(i => !fresh.has(i.id))]
+      }) }, e => { if (live) setErr(friendlyError(e)) })
+    return () => { live = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tick, key])
+
+  const choose = (b: Builtin) => { setBuiltin(b); setViewId(null); setBoard(false); setLabel('none'); setQ(''); setSel(null); setErr('') }
+  const chooseView = (v: SavedView) => { setViewId(v.id); setBoard(v.mode === 'board'); setLabel('none'); setQ(''); setSel(null); setErr('') }
+
+  // B toggles List/Board, only when typing is not happening and single keys are on.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() !== 'b' || !shortcutAllowed(e, singleKeys)) return
+      setBoard(b => !b)
+    }
+    addEventListener('keydown', onKey)
+    return () => removeEventListener('keydown', onKey)
+  }, [singleKeys])
+
+  const more = () => {
+    if (!next) return
+    api<IssuePage>(`/issues?${queryParams(filter, { limit: '50', before: String(next) })}`)
+      .then(r => { setRows(prev => { const seen = new Set(prev.map(i => i.id)); return [...prev, ...r.items.filter(i => !seen.has(i.id))] }); setNext(r.next) }, e => setErr(friendlyError(e)))
   }
-  const list = all.filter(inList).filter(i => i.status !== 'cancelled' || filter === 'all')
-  const counts = {
-    all: all.filter(i => i.status !== 'done' && i.status !== 'cancelled').length,
-    you: all.filter(i => i.assignee_agent === null && i.status !== 'done' && i.status !== 'cancelled').length,
-    running: all.filter(i => i.run_state !== 'none').length,
-    inbox: all.filter(i => i.status === 'in_review').length,
+  const saveView = () => {
+    if (!viewName.trim()) return
+    api<{ id: number }>('/views', 'POST', { name: viewName.trim(), query: filter, mode: board ? 'board' : 'list' })
+      .then(() => { setViewName(''); views.reload?.() }, e => setErr(friendlyError(e)))
   }
-  const agentName = (id: number | null) => (id === null ? 'you' : agents.data?.find(a => a.id === id)?.name ?? `agent ${id}`)
+  const deleteView = (id: number) => api(`/views/${id}/delete`, 'POST').then(() => { if (viewId === id) setViewId(null); views.reload?.() }, e => setErr(friendlyError(e)))
+  const renameView = (v: SavedView) => {
+    const name = prompt('View name', v.name)
+    if (name?.trim()) api(`/views/${v.id}`, 'PUT', { name: name.trim() }).then(() => views.reload?.(), e => setErr(friendlyError(e)))
+  }
+
+  const labelName = (id: number | null) => (id === null ? 'you' : agents.data?.find(a => a.id === id)?.name ?? `agent ${id}`)
   return (
     <>
       <Column title="Work" width="w-[300px]" actions={<Button variant="outline" size="icon" className="size-8" aria-label="New issue" onClick={() => { setCreating(true); setSel(null) }}><Plus className="size-4" /></Button>}>
         <GroupLabel>Issues</GroupLabel>
-        {([['inbox', 'Inbox', counts.inbox], ['running', 'Running', counts.running], ['all', 'All issues', counts.all], ['you', 'My issues', counts.you]] as [Filter, string, number][]).map(([id, label, n]) => (
-          <ListItem key={id} title={label} selected={filter === id} meta={String(n)} onClick={() => { setFilter(id); setSel(null) }} />
-        ))}
+        {BUILTINS.map(([id, name]) => <ListItem key={id} title={name} selected={viewId === null && builtin === id} meta={String(counts.data?.[id === 'you' ? 'you' : id] ?? 0)} onClick={() => choose(id)} />)}
+        <GroupLabel>Views</GroupLabel>
+        {(views.data ?? []).length === 0 && <p className="px-4 py-1 text-xs text-muted-foreground">Filter the list, then save it as a view.</p>}
+        {(views.data ?? []).map(v => <div key={v.id} className="group flex items-center">
+          <ListItem title={v.name} selected={viewId === v.id} meta={v.mode === 'board' ? 'Board' : undefined} onClick={() => chooseView(v)} />
+          <button className="mr-2 hidden text-xs text-faint hover:text-foreground group-hover:block" aria-label={`Rename ${v.name}`} onClick={() => renameView(v)}>rename</button>
+          <button className="mr-3 hidden text-xs text-bad group-hover:block" aria-label={`Delete ${v.name}`} onClick={() => deleteView(v.id)}>delete</button>
+        </div>)}
+        <div className="mt-2 border-t px-4 pt-3">
+          <Input aria-label="View name" placeholder="Save this view…" value={viewName} onChange={e => setViewName(e.target.value)} className="h-8" />
+          <div className="mt-1.5 flex items-center gap-1.5">
+            <Button size="sm" variant="outline" disabled={!viewName.trim()} onClick={saveView}>Save {board ? 'board' : 'list'}</Button>
+          </div>
+        </div>
         <GroupLabel>Agents</GroupLabel>
         <div className="flex flex-wrap gap-1.5 px-4 py-1">
           {(agents.data ?? []).map(a => <Badge key={a.id} variant="secondary" title={a.available === false ? a.reason : a.profile}>{a.emoji} {a.name}</Badge>)}
@@ -62,40 +148,90 @@ export default function Work({ tick, nav, param, status: _s, runSteps }: PagePro
         <div className="mt-3 border-t px-4 pt-3"><a className="text-sm text-muted-foreground underline underline-offset-4 hover:text-foreground" href="#/team">Manage agents</a></div>
       </Column>
       <section className="flex min-w-0 flex-1 flex-col">
-        <Header crumb="Work" title={creating ? 'New issue' : sel !== null ? (all.find(i => i.id === sel)?.key ?? 'Issue') : filter === 'inbox' ? 'Inbox' : filter === 'running' ? 'Running' : filter === 'you' ? 'My issues' : 'All issues'}>
-          <Button variant="outline" size="sm" onClick={() => { setCreating(true); setSel(null) }}><Plus className="size-4" />New issue</Button>
+        <Header crumb="Work" title={creating ? 'New issue' : sel !== null ? 'Issue' : saved?.name ?? BUILTINS.find(b => b[0] === builtin)![1]}>
+          <div className="flex items-center gap-1.5">
+            <Input aria-label="Search issues" placeholder="Search…" value={q} onChange={e => setQ(e.target.value)} className="h-8 w-40" />
+            <select aria-label="Filter by label" className="h-8 rounded-md border bg-background px-2 text-sm text-foreground" value={label} onChange={e => setLabel(e.target.value)}>
+              <option value="none">All labels</option>
+              {(labelsF.data ?? []).map(l => <option key={l.id} value={String(l.id)}>{l.name}</option>)}
+            </select>
+            <Button variant={board ? 'default' : 'outline'} size="sm" aria-pressed={board} onClick={() => setBoard(b => !b)} title="Toggle board (B)">{board ? 'Board' : 'List'}</Button>
+            <Button variant="outline" size="sm" onClick={() => { setCreating(true); setSel(null) }}><Plus className="size-4" />New issue</Button>
+          </div>
         </Header>
-        <div className="flex-1 overflow-auto">
+        {err && <p role="alert" className="border-b px-5 py-2 text-sm text-bad">{err}</p>}
+        <div className="flex min-h-0 flex-1 flex-col overflow-auto">
           {creating ? <NewIssue agents={agents.data ?? []} projects={projects.data ?? []} onDone={id => { setCreating(false); setSel(id); nav(`work/${id}`) }} />
-            : sel !== null ? <IssueView key={sel} id={sel} tick={tick} runSteps={runSteps} agents={agents.data ?? []} projects={projects.data ?? []} nav={nav} />
-            : <Section f={issues}>{() => list.length === 0
-              ? <Empty title={filter === 'inbox' ? 'Nothing waits for your review.' : filter === 'running' ? 'No agent is running.' : 'No issues yet.'}>Ask the chat for something, and accept its “Create it” card. Or <button type="button" className="underline" onClick={() => setCreating(true)}>open an issue yourself</button>.</Empty>
-              : <ul className="divide-y">
-                {list.map(i => {
-                  const [label, tone] = STATUS[i.status] ?? [i.status, 'faint']
-                  return (
+            : sel !== null ? <IssueView key={sel} id={sel} tick={tick} runSteps={runSteps} agents={agents.data ?? []} projects={projects.data ?? []} labels={labelsF.data ?? []} nav={nav} />
+            : board ? <Board filter={filter} tick={boardTick} labels={labelsF.data ?? []} onOpen={id => { setSel(id); nav(`work/${id}`) }} agents={agents.data ?? []} />
+            : <div className="flex-1">
+              {rows.length === 0 ? <Empty title="No issues here.">Ask the chat for something, or <button type="button" className="underline" onClick={() => setCreating(true)}>open an issue yourself</button>.</Empty>
+                : <ul className="divide-y">
+                  {rows.map(i => (
                     <li key={i.id}>
                       <button type="button" onClick={() => { setSel(i.id); nav(`work/${i.id}`) }} className="flex w-full items-start gap-3 px-5 py-3 text-left hover:bg-accent">
-                        <span className="mt-1.5"><Dot tone={i.run_state !== 'none' ? 'run' : tone} /></span>
+                        <span className="mt-1.5"><Dot tone={i.run_state !== 'none' ? 'run' : i.status === 'in_review' ? 'needs' : i.status === 'blocked' ? 'bad' : i.status === 'done' ? 'ok' : 'faint'} /></span>
                         <span className="min-w-0 flex-1">
                           <span className="block truncate font-medium">{i.title}</span>
-                          <span className="block truncate text-[13px] text-muted-foreground">{i.key} · {label} · {agentName(i.assignee_agent)}{i.private ? ' · private' : ''}</span>
+                          <span className="mt-0.5 block truncate text-xs text-muted-foreground">{i.key} · {labelName(i.assignee_agent)} · {i.status.replace('_', ' ')}</span>
+                          {i.labels.length > 0 && <span className="mt-1 flex flex-wrap gap-1">{i.labels.map(l => <LabelChip key={l.id} label={l} />)}</span>}
                         </span>
-                        <span className="text-xs whitespace-nowrap text-faint">{ago(i.updated_at)}</span>
                       </button>
                     </li>
-                  )
-                })}
-              </ul>}
-            </Section>}
+                  ))}
+                </ul>}
+              {next !== null && <div className="p-4"><Button variant="outline" size="sm" onClick={more}>Load more</Button></div>}
+            </div>}
         </div>
       </section>
     </>
   )
 }
 
-/** One issue: description, activity, agent runs and files, comment box, properties. */
-function IssueView({ id, tick, runSteps, agents, projects, nav }: { id: number; tick: number; runSteps: Record<number, { id?: string; tool?: string; detail?: string; state?: string }[]>; agents: Agent[]; projects: Project[]; nav: (p: string) => void }) {
+function LabelChip({ label }: { label: Label }) {
+  const tone: Record<string, string> = { gray: 'bg-muted text-foreground', red: 'bg-red-500/15 text-red-700 dark:text-red-300', orange: 'bg-orange-500/15 text-orange-700 dark:text-orange-300', yellow: 'bg-yellow-500/15 text-yellow-700 dark:text-yellow-300', green: 'bg-green-500/15 text-green-700 dark:text-green-300', blue: 'bg-blue-500/15 text-blue-700 dark:text-blue-300', purple: 'bg-purple-500/15 text-purple-700 dark:text-purple-300', pink: 'bg-pink-500/15 text-pink-700 dark:text-pink-300' }
+  return <span className={`inline-flex rounded-full px-1.5 py-0.5 text-[11px] font-medium ${tone[label.color] ?? tone.gray}`}>{label.name}</span>
+}
+
+/** Five status columns, each with its own cursor; the tick is already debounced by the page. */
+function Board({ filter, tick, labels, agents, onOpen }: { filter: ViewQuery; tick: number; labels: Label[]; agents: Agent[]; onOpen: (id: number) => void }) {
+  return <div className="flex gap-3 overflow-x-auto p-4">{BOARD.map(([status, name]) => <BoardColumn key={status} status={status} name={name} filter={filter} tick={tick} labels={labels} agents={agents} onOpen={onOpen} />)}</div>
+}
+
+function BoardColumn({ status, name, filter, tick, labels, agents, onOpen }: { status: string; name: string; filter: ViewQuery; tick: number; labels: Label[]; agents: Agent[]; onOpen: (id: number) => void }) {
+  const [rows, setRows] = useState<IssueRow[]>([])
+  const [next, setNext] = useState<number | null>(null)
+  const [err, setErr] = useState('')
+  const p = queryParams(filter, { status, limit: '20' })
+  useEffect(() => {
+    api<IssuePage>(`/issues?${p}`).then(r => { setRows(r.items); setNext(r.next); setErr('') }, e => setErr(friendlyError(e)))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tick, p])
+  const more = () => { if (!next) return; api<IssuePage>(`/issues?${queryParams(filter, { status, limit: '20', before: String(next) })}`).then(r => { setRows(prev => { const seen = new Set(prev.map(i => i.id)); return [...prev, ...r.items.filter(i => !seen.has(i.id))] }); setNext(r.next) }) }
+  const move = (id: number, to: string) => api(`/issues/${id}`, 'PUT', { status: to }).then(() => api<IssuePage>(`/issues?${p}`).then(r => { setRows(r.items); setNext(r.next) }), e => toast.error('Not moved', { description: friendlyError(e) }))
+  void labels
+  return (
+    <div className="flex w-[260px] shrink-0 flex-col rounded-xl border bg-card">
+      <div className="flex items-center gap-2 border-b px-3 py-2"><span className="text-sm font-semibold">{name}</span><span className="flex-1" /><span className="text-xs text-faint">{rows.length}</span></div>
+      <div className="flex flex-1 flex-col gap-2 overflow-auto p-2">
+        {err && <p className="text-xs text-bad">{err}</p>}
+        {rows.map(i => (
+          <div key={i.id} className="rounded-lg border p-2 text-sm">
+            <button className="block w-full truncate text-left font-medium hover:underline" onClick={() => onOpen(i.id)}>{i.title}</button>
+            <div className="mt-1 text-xs text-muted-foreground">{i.key} · {i.assignee_agent === null ? 'you' : agents.find(a => a.id === i.assignee_agent)?.name ?? `agent ${i.assignee_agent}`}</div>
+            {i.labels.length > 0 && <div className="mt-1 flex flex-wrap gap-1">{i.labels.map(l => <LabelChip key={l.id} label={l} />)}</div>}
+            <select aria-label={`Move ${i.key}`} className="mt-1.5 h-7 w-full rounded-md border bg-background px-1 text-xs" value={status} onChange={e => move(i.id, e.target.value)}>
+              {BOARD.map(([s, n]) => <option key={s} value={s}>{n}</option>)}
+            </select>
+          </div>
+        ))}
+        {next !== null && <Button variant="ghost" size="sm" onClick={more}>Load more</Button>}
+      </div>
+    </div>
+  )
+}
+
+function IssueView({ id, tick, runSteps, agents, projects, labels, nav }: { id: number; tick: number; runSteps: Record<number, { id?: string; tool?: string; detail?: string; state?: string }[]>; agents: Agent[]; projects: Project[]; labels: Label[]; nav: (p: string) => void }) {
   const d = useFetch<IssueDetail>(`/issues/${id}`, tick)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -153,6 +289,16 @@ function IssueView({ id, tick, runSteps, agents, projects, nav }: { id: number; 
         </div>
         <h2 className="mt-1 text-2xl font-semibold tracking-tight text-balance">{issue.title}</h2>
         {issue.description && <p className="mt-2 whitespace-pre-wrap text-[15px] leading-7 text-foreground/90">{issue.description}</p>}
+        <div className="mt-2 flex flex-wrap items-center gap-1.5" aria-label="Labels">
+          {labels.map(l => {
+            const on = (detail?.labels ?? []).some(x => x.id === l.id)
+            return <button key={l.id} aria-pressed={on} onClick={() => {
+              const ids = (detail?.labels ?? []).map(x => x.id)
+              patch({ labels: on ? ids.filter(x => x !== l.id) : [...ids, l.id] })
+            }} className={on ? 'opacity-100' : 'opacity-40 hover:opacity-70'}><LabelChip label={l} /></button>
+          })}
+          <a className="text-xs text-muted-foreground underline" href="#/settings/labels">labels</a>
+        </div>
         {issue.private === 1 && (
           <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-needs/30 bg-needs/10 px-3 py-2 text-sm text-needs">
             <span>This issue is private: a workspace agent (the Studio) cannot take it. Copy the brief into a fresh issue to run it.</span>

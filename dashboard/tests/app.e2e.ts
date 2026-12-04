@@ -295,7 +295,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await call(app.baseUrl, `/threads/${t.id}/messages`, 'POST', { text: 'CREATE_ISSUE for Forge' })
     const p = await until(async () => (await call(app.baseUrl, '/proposals?state=pending')).find((x: { kind: string }) => x.kind === 'create_issue'), 'the create_issue card')
     await call(app.baseUrl, `/proposals/${p.id}/accept`, 'POST')
-    const issue = await until(async () => (await call(app.baseUrl, '/issues?assignee=' + studio.id)).find((x: { title: string }) => x.title === 'Promo for Forge'), 'the issue from chat')
+    const issue = await until(async () => (await call(app.baseUrl, '/issues?assignee=' + studio.id + '&limit=200')).items.find((x: { title: string }) => x.title === 'Promo for Forge'), 'the issue from chat')
     await until(async () => (await call(app.baseUrl, `/issues/${issue.id}`)).runs.some((j: { state: string }) => j.state === 'succeeded'), 'the chat issue run')
     await app.open('/#/help')
     await expect(screen.getByText('The old pages (Overview, Needs you, Jobs, Timeline, Opportunities, the research inbox) are still here, under System above.')).toBeVisible()
@@ -319,7 +319,7 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await expect(screen.getByRole('alert')).toContainText('no such folder')
     await expect(screen.getByRole('button', { name: 'Add project' })).toBeVisible()
     await call(app.baseUrl, `/projects/${p.id}/review`, 'POST')
-    const issue = await until(async () => (await call(app.baseUrl, '/issues')).find((i: { project_id: number | null }) => i.project_id === p.id), 'the review issue')
+    const issue = await until(async () => (await call(app.baseUrl, '/issues?limit=200')).items.find((i: { project_id: number | null }) => i.project_id === p.id), 'the review issue')
     const d = await until(async () => {
       const d = await call(app.baseUrl, `/issues/${issue.id}`)
       return d.runs.some((j: { state: string }) => j.state === 'succeeded') && d
@@ -370,6 +370,55 @@ describe('Personal OS dashboard', { serial: true }, () => {
     const after = await call(app.baseUrl, `/issues/${r.id}`)
     expect(after.comments.some((x: { body: string }) => x.body === '@webby again')).toBe(true)
     await call(app.baseUrl, '/settings', 'PUT', { runs_per_issue_day: '6' })
+  })
+
+  test('labels, saved views, a paged board and the cursor', async ({ app, screen }) => {
+    const ops = await call(app.baseUrl, '/labels', 'POST', { name: 'Ops', color: 'green' })
+    const design = await call(app.baseUrl, '/labels', 'POST', { name: 'Design', color: 'purple' })
+    const dup = await fetch(`${app.baseUrl}/api/labels`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'ops' }) })
+    expect(dup.status).toBe(409)
+    const r = await call(app.baseUrl, '/issues', 'POST', { title: 'Tagged task', description: 'Label me.' })
+    await call(app.baseUrl, `/issues/${r.id}`, 'PUT', { labels: [ops.id, design.id] })
+    let d = await call(app.baseUrl, `/issues/${r.id}`)
+    expect(d.labels.map((l: { name: string }) => l.name)).toEqual(['Design', 'Ops'])
+    const filtered = await call(app.baseUrl, `/issues?label=${ops.id}`)
+    expect(filtered.items.some((i: { id: number }) => i.id === r.id)).toBe(true)
+    // The issue page shows the chips; clicking one toggles it through the API.
+    await app.open(`/#/work/${r.id}`)
+    await expect(screen.getByRole('button', { name: 'Design' })).toHaveAttribute('aria-pressed', 'true')
+    await screen.getByRole('button', { name: 'Design' }).tap()
+    d = await until(async () => {
+      const x = await call(app.baseUrl, `/issues/${r.id}`)
+      return x.labels.length === 1 && x
+    }, 'the label to be removed')
+    expect(d.labels[0].name).toBe('Ops')
+    // A saved view with a board layout, applied from the sidebar.
+    const v = await call(app.baseUrl, '/views', 'POST', { name: 'Running board', query: { status: 'todo' }, mode: 'board' })
+    const views = await call(app.baseUrl, '/views')
+    expect(views.find((x: { id: number }) => x.id === v.id).mode).toBe('board')
+    const bad = await fetch(`${app.baseUrl}/api/views`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Bad', query: { wat: 1 }, mode: 'list' }) })
+    expect(bad.status).toBe(400)
+    await app.open('/#/work')
+    await screen.getByRole('button', { name: /Running board/ }).first().tap()
+    await expect(screen.getByText('To do').first()).toBeVisible()
+    await screen.getByLabel(`Move POS-${r.id}`).selectOption({ label: 'Done' })
+    await until(async () => (await call(app.baseUrl, '/issues?status=done&limit=200')).items.some((i: { id: number }) => i.id === r.id), 'the card to move to Done')
+    // Paging: a cursor walks the table once, with no repeated ids.
+    const seen = new Set<number>()
+    let before: number | null = null
+    for (let i = 0; i < 40; i++) {
+      const page = await call(app.baseUrl, `/issues?limit=7${before ? `&before=${before}` : ''}`)
+      for (const x of page.items) { expect(seen.has(x.id)).toBe(false); seen.add(x.id) }
+      if (!page.next) break
+      before = page.next
+    }
+    expect(seen.size).toBeGreaterThan(2)
+    // Deleting a label detaches it and leaves the issue.
+    await call(app.baseUrl, `/labels/${ops.id}/delete`, 'POST')
+    const after = await call(app.baseUrl, `/issues/${r.id}`)
+    expect(after.labels.length).toBe(0)
+    expect(after.issue.title).toBe('Tagged task')
+    await call(app.baseUrl, `/views/${v.id}/delete`, 'POST')
   })
 
   test('the command palette searches, and Tab switches to asking the chat', async ({ app, screen, browser }) => {

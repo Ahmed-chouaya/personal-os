@@ -1,4 +1,4 @@
-use crate::{App, actions, chat, connectors, db, issues, projects, sched, uploads};
+use crate::{App, actions, chat, connectors, db, issues, labels, projects, sched, uploads, views};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -65,6 +65,13 @@ pub async fn serve(app: Arc<App>) {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/topics/unpause", post(unpause))
         .route("/issues", get(list_issues).post(create_issue))
+        .route("/issues/counts", get(issue_counts))
+        .route("/labels", get(list_labels).post(create_label))
+        .route("/labels/{id}", put(update_label))
+        .route("/labels/{id}/delete", post(delete_label))
+        .route("/views", get(list_views).post(create_view))
+        .route("/views/{id}", put(update_view))
+        .route("/views/{id}/delete", post(delete_view))
         .route("/issues/{id}", get(issue_detail).put(update_issue))
         .route("/issues/{id}/run", post(run_issue))
         .route("/issues/{id}/comments", post(add_issue_comment))
@@ -1261,28 +1268,152 @@ fn issue_or_404(c: &rusqlite::Connection, id: i64) -> Result<db::Issue, (StatusC
 }
 
 async fn list_issues(State(app): S, Query(q): Query<HashMap<String, String>>) -> R {
+    let f = issues::IssueFilter::from_query(&q).map_err(|e| bad(&e))?;
+    let limit = match q.get("limit") {
+        Some(s) => s.trim().parse::<i64>().map_err(|_| bad("limit must be a number"))?.clamp(1, issues::MAX_PAGE),
+        None => 50,
+    };
+    let before = match q.get("before") {
+        Some(s) => {
+            let b: i64 = s.trim().parse().map_err(|_| bad("before must be a number"))?;
+            if b < 1 {
+                return Err(bad("before must be a positive id"));
+            }
+            Some(b)
+        }
+        None => None,
+    };
     let c = app.db.lock().unwrap();
-    let mut conds: Vec<String> = vec![];
-    let mut args: Vec<rusqlite::types::Value> = vec![];
-    if let Some(s) = q.get("status").filter(|s| !s.is_empty()) {
-        if !issues::STATUSES.contains(&s.as_str()) {
-            return Err(bad("unknown status"));
-        }
-        conds.push(format!("i.status=?{}", args.len() + 1));
-        args.push(rusqlite::types::Value::Text(s.clone()));
+    let (items, next) = db::issue_page(&c, &f, limit, before).map_err(err)?;
+    let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
+    let mut map = labels::for_issues(&c, &ids).map_err(err)?;
+    let out: Vec<Value> = items
+        .into_iter()
+        .map(|i| {
+            let mut v = serde_json::to_value(&i).unwrap();
+            v["labels"] = json!(map.remove(&i.id).unwrap_or_default());
+            v
+        })
+        .collect();
+    Ok(Json(json!({"items": out, "next": next})))
+}
+
+async fn issue_counts(State(app): S, Query(q): Query<HashMap<String, String>>) -> R {
+    let f = issues::IssueFilter::from_query(&q).map_err(|e| bad(&e))?;
+    let c = app.db.lock().unwrap();
+    let (all, open, inbox, running, you) = db::issue_counts(&c, &f).map_err(err)?;
+    Ok(Json(json!({"all": all, "open": open, "inbox": inbox, "running": running, "you": you})))
+}
+
+async fn list_labels(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    let rows: Vec<Value> = labels::list(&c)
+        .map_err(err)?
+        .into_iter()
+        .map(|(l, open)| json!({"id": l.id, "name": l.name, "color": l.color, "open_issues": open}))
+        .collect();
+    Ok(Json(json!(rows)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewLabel {
+    name: String,
+    #[serde(default)]
+    color: Option<String>,
+}
+
+async fn create_label(State(app): S, Json(b): Json<NewLabel>) -> R {
+    let id = {
+        let c = app.db.lock().unwrap();
+        labels::create(&c, &b.name, b.color.as_deref()).map_err(|e| if e.contains("taken") { conflict(e) } else { bad(&e) })?
+    };
+    app.notify();
+    Ok(Json(json!({"id": id})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LabelUpdate {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    color: Option<String>,
+}
+
+async fn update_label(State(app): S, Path(id): Path<i64>, Json(b): Json<LabelUpdate>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        labels::update(&c, id, b.name.as_deref(), b.color.as_deref()).map_err(|e| if e.contains("taken") { conflict(e) } else { bad(&e) })?;
     }
-    match q.get("assignee").map(|s| s.as_str()) {
-        Some("you") => conds.push("i.assignee_agent IS NULL".into()),
-        Some(a) if !a.is_empty() => {
-            let id: i64 = a.parse().map_err(|_| bad("assignee must be you or an agent id"))?;
-            conds.push(format!("i.assignee_agent=?{}", args.len() + 1));
-            args.push(rusqlite::types::Value::Integer(id));
-        }
-        _ => {}
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn delete_label(State(app): S, Path(id): Path<i64>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        labels::delete(&c, id).map_err(|e| bad(&e))?;
+        db::event(&c, None, "label", &format!("label #{id} removed"));
     }
-    let sql = if conds.is_empty() { "1".to_string() } else { conds.join(" AND ") };
-    let list = db::issues(&c, &sql, rusqlite::params_from_iter(args)).map_err(err)?;
-    Ok(Json(json!(list)))
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn list_views(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    Ok(Json(json!(views::list(&c).map_err(err)?)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewView {
+    name: String,
+    query: serde_json::Value,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    position: Option<i64>,
+}
+
+async fn create_view(State(app): S, Json(b): Json<NewView>) -> R {
+    let id = {
+        let c = app.db.lock().unwrap();
+        views::create(&c, &b.name, &b.query, b.mode.as_deref().unwrap_or("list"), b.position).map_err(|e| bad(&e))?
+    };
+    app.notify();
+    Ok(Json(json!({"id": id})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewUpdate {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    query: Option<serde_json::Value>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    position: Option<i64>,
+}
+
+async fn update_view(State(app): S, Path(id): Path<i64>, Json(b): Json<ViewUpdate>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        views::update(&c, id, b.name.as_deref(), b.query.as_ref(), b.mode.as_deref(), b.position).map_err(|e| bad(&e))?;
+    }
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn delete_view(State(app): S, Path(id): Path<i64>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        views::delete(&c, id).map_err(|e| bad(&e))?;
+    }
+    app.notify();
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]
@@ -1296,6 +1427,9 @@ struct NewIssue {
     priority: Option<String>,
     #[serde(default)]
     project_id: Option<i64>,
+    /// Tri-state: absent = none, [] = none, [ids] = that set.
+    #[serde(default)]
+    labels: Option<Vec<i64>>,
 }
 
 async fn create_issue(State(app): S, Json(b): Json<NewIssue>) -> R {
@@ -1310,7 +1444,7 @@ async fn create_issue(State(app): S, Json(b): Json<NewIssue>) -> R {
     if !issues::PRIORITIES.contains(&priority.as_str()) {
         return Err(bad("unknown priority"));
     }
-    let (id, job_id) = {
+    let (id, job_id, warning) = {
         let c = app.db.lock().unwrap();
         if let Some(a) = b.assignee {
             let agent = db::get_agent(&c, a).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))?;
@@ -1321,21 +1455,36 @@ async fn create_issue(State(app): S, Json(b): Json<NewIssue>) -> R {
         if let Some(p) = b.project_id {
             db::project(&c, p).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such project".to_string()))?;
         }
-        c.execute(
-            "INSERT INTO issues(title,description,status,priority,assignee_agent,project_id,created_at,updated_at) VALUES(?1,?2,'todo',?3,?4,?5,?6,?6)",
-            params![title, b.description, priority, b.assignee, b.project_id, db::now()],
-        )
-        .map_err(err)?;
-        let id = c.last_insert_rowid();
-        db::issue_event(&c, id, None, "created", &title);
-        let job = match b.assignee {
-            Some(_) => Some(issues::enqueue_run(&c, id, "user", app.canary.lock().unwrap().ok).map_err(conflict)?),
-            None => None,
+        // Validate every label before the first write; the insert and the links share one tx.
+        let label_ids = match &b.labels {
+            Some(ids) => labels::validate_ids(&c, ids).map_err(|e| bad(&e))?,
+            None => vec![],
         };
-        (id, job)
+        let id = db::tx(&c, |c| {
+            c.execute(
+                "INSERT INTO issues(title,description,status,priority,assignee_agent,project_id,created_at,updated_at) VALUES(?1,?2,'todo',?3,?4,?5,?6,?6)",
+                params![title, b.description, priority, b.assignee, b.project_id, db::now()],
+            )
+            .map_err(|e| e.to_string())?;
+            let id = c.last_insert_rowid();
+            labels::set_for_issue(c, id, &label_ids)?;
+            db::issue_event(c, id, None, "created", &title);
+            Ok(id)
+        })
+        .map_err(conflict)?;
+        // The run is queued after the commit; a refusal keeps the issue and says why (never a 409
+        // hiding an issue the author cannot see).
+        let (job, warning) = match b.assignee {
+            Some(_) => match issues::enqueue_run(&c, id, "user", app.canary.lock().unwrap().ok) {
+                Ok(j) => (Some(j), None),
+                Err(e) => (None, Some(e)),
+            },
+            None => (None, None),
+        };
+        (id, job, warning)
     };
     app.notify();
-    Ok(Json(json!({"id": id, "job_id": job_id})))
+    Ok(Json(json!({"id": id, "job_id": job_id, "warning": warning})))
 }
 
 async fn issue_detail(State(app): S, Path(id): Path<i64>) -> R {
@@ -1344,6 +1493,7 @@ async fn issue_detail(State(app): S, Path(id): Path<i64>) -> R {
     let comments = issues::comments(&c, id).map_err(err)?;
     let runs = db::jobs_where(&c, "issue_id=?1 AND kind='agent_run' ORDER BY id", [id]).map_err(err)?;
     let deliverables = crate::studio::list(&c, "job_id IN (SELECT id FROM jobs WHERE issue_id=?1)", [id]);
+    let labels = labels::for_issue(&c, id).map_err(err)?;
     let events: Vec<Value> = c
         .prepare("SELECT id,ts,job_id,kind,message FROM events WHERE issue_id=?1 ORDER BY id")
         .and_then(|mut st| {
@@ -1351,7 +1501,7 @@ async fn issue_detail(State(app): S, Path(id): Path<i64>) -> R {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(Json(json!({"issue": issue, "comments": comments, "runs": runs, "deliverables": deliverables, "events": events})))
+    Ok(Json(json!({"issue": issue, "comments": comments, "runs": runs, "deliverables": deliverables, "events": events, "labels": labels})))
 }
 
 async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
@@ -1400,6 +1550,16 @@ async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
             }
             let _ = c.execute("UPDATE jobs SET state='cancelled', error='project changed', finished_at=?1 WHERE issue_id=?2 AND kind='agent_run' AND state='queued'", params![db::now(), id]);
         }
+        // Labels: absent = unchanged, null/[] = clear, [ids] = that set (validated before any write).
+        let labels_changed = v.get("labels").is_some();
+        let new_labels: Option<Vec<i64>> = match v.get("labels") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(a)) => {
+                let ids: Vec<i64> = a.iter().map(|x| x.as_i64().ok_or(bad("labels must be ids"))).collect::<Result<_, _>>()?;
+                Some(labels::validate_ids(&c, &ids).map_err(|e| bad(&e))?)
+            }
+            Some(_) => return Err(bad("labels must be a list of ids")),
+        };
         let mut status = issue.status.clone();
         if let Some(s) = v.get("status") {
             let s = s.as_str().ok_or(bad("status must be text"))?;
@@ -1439,34 +1599,42 @@ async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
             }
             let _ = c.execute("UPDATE jobs SET state='cancelled', error='assignee changed', finished_at=?1 WHERE issue_id=?2 AND kind='agent_run' AND state='queued'", params![db::now(), id]);
         }
-        // Closing an issue cancels its queued run; an active one gets the stop signal.
+        // Closing is refused while a run is active (a board click must not stop an agent silently);
+        // a queued run is cancelled. The status change and the label replace share one tx.
         if closed(&status) && status != issue.status {
-            let _ = c.execute("UPDATE jobs SET state='cancelled', error='issue closed', finished_at=?1 WHERE issue_id=?2 AND kind='agent_run' AND state='queued'", params![db::now(), id]);
             if issue.run_state == "running" {
-                if let Some((jid, n)) = app.running.lock().unwrap().clone() {
-                    if jid == issue.last_run_id.unwrap_or(-1) {
-                        n.notify_one();
-                    }
-                }
+                return Err(conflict("A run is active for this issue; wait for it or stop it first".into()));
             }
+            let _ = c.execute("UPDATE jobs SET state='cancelled', error='issue closed', finished_at=?1 WHERE issue_id=?2 AND kind='agent_run' AND state='queued'", params![db::now(), id]);
         }
-        c.execute(
-            "UPDATE issues SET title=?1, description=?2, status=?3, priority=?4, assignee_agent=?5, project_id=?6, updated_at=?7 WHERE id=?8",
-            params![title, description, status, priority, new_assignee, new_project, db::now(), id],
-        )
-        .map_err(err)?;
+        db::tx(&c, |c| {
+            c.execute(
+                "UPDATE issues SET title=?1, description=?2, status=?3, priority=?4, assignee_agent=?5, project_id=?6, updated_at=?7 WHERE id=?8",
+                params![title, description, status, priority, new_assignee, new_project, db::now(), id],
+            )
+            .map_err(|e| e.to_string())?;
+            if labels_changed {
+                labels::set_for_issue(c, id, &new_labels.clone().unwrap_or_default())?;
+            }
+            Ok(())
+        })
+        .map_err(conflict)?;
         if status != issue.status {
             db::issue_event(&c, id, None, "status", &format!("{} → {}", issue.status, status));
         }
         let mut job = None;
+        let mut warning = None;
         // A change of agent or project cancels a queued run; restart it when an agent is assigned.
         if (assignee_differs || (project_changed && new_project != issue.project_id)) && new_assignee.is_some() && !closed(&status) {
-            job = Some(issues::enqueue_run(&c, id, "user", app.canary.lock().unwrap().ok).map_err(conflict)?);
+            match issues::enqueue_run(&c, id, "user", app.canary.lock().unwrap().ok) {
+                Ok(j) => job = Some(j),
+                Err(e) => warning = Some(e),
+            }
         }
-        job
+        (job, warning)
     };
     app.notify();
-    Ok(Json(json!({"ok": true, "job_id": job_id})))
+    Ok(Json(json!({"ok": true, "job_id": job_id.0, "warning": job_id.1})))
 }
 
 async fn run_issue(State(app): S, Path(id): Path<i64>) -> R {
@@ -1582,13 +1750,23 @@ async fn duplicate_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
         if let Some(a) = b.assignee {
             db::get_agent(&c, a).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))?;
         }
-        c.execute(
-            "INSERT INTO issues(title,description,status,priority,assignee_agent,thread_id,project_id,created_at,updated_at) VALUES(?1,?2,'todo',?3,?4,?5,?6,?7,?7)",
-            params![format!("{} (copy)", issue.title), issue.description, issue.priority, b.assignee, issue.thread_id, issue.project_id, db::now()],
-        )
-        .map_err(err)?;
-        let new = c.last_insert_rowid();
-        db::issue_event(&c, new, None, "created", &format!("copy of {}", issue.key));
+        let new = db::tx(&c, |c| {
+            c.execute(
+                "INSERT INTO issues(title,description,status,priority,assignee_agent,thread_id,project_id,created_at,updated_at) VALUES(?1,?2,'todo',?3,?4,?5,?6,?7,?7)",
+                params![format!("{} (copy)", issue.title), issue.description, issue.priority, b.assignee, issue.thread_id, issue.project_id, db::now()],
+            )
+            .map_err(|e| e.to_string())?;
+            let new = c.last_insert_rowid();
+            // A copy keeps the labels that still exist.
+            let ids: Vec<i64> = c
+                .prepare("SELECT il.label_id FROM issue_labels il JOIN labels l ON l.id=il.label_id WHERE il.issue_id=?1")
+                .and_then(|mut st| st.query_map([id], |r| r.get(0))?.collect())
+                .unwrap_or_default();
+            labels::set_for_issue(c, new, &ids)?;
+            db::issue_event(c, new, None, "created", &format!("copy of {}", issue.key));
+            Ok(new)
+        })
+        .map_err(conflict)?;
         let job = match b.assignee {
             Some(_) => Some(issues::enqueue_run(&c, new, "user", app.canary.lock().unwrap().ok).map_err(conflict)?),
             None => None,

@@ -9,6 +9,190 @@ pub const PRIORITIES: &[&str] = &["none", "urgent", "high", "medium", "low"];
 pub const PROFILES: &[&str] = &["none", "web", "workspace"];
 pub const MAX_COMMENTS_IN_BRIEF: usize = 30;
 pub const MAX_ATTACHMENTS_AT_PICKUP: usize = 20;
+pub const MAX_PAGE: i64 = 200;
+pub const MAX_Q: usize = 80;
+pub const MAX_LABELS_PER_ISSUE: usize = 20;
+
+/// The one filter type: query strings and saved-view JSON both parse into it, and both reject
+/// unknown keys. Nothing from it is ever concatenated into SQL; `where_sql` binds every value.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IssueFilter {
+    pub status: Vec<String>,
+    pub assignee: Option<String>, // "you" or a numeric agent id as text
+    pub label: Option<i64>,
+    pub run: bool,
+    pub q: Option<String>,
+}
+
+/// `%`, `_` and the escape itself are literal. Order matters: the escape first.
+pub fn like_pattern(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() + 2);
+    out.push('%');
+    for ch in q.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+fn statuses(raw: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = vec![];
+    for s in raw.split(',').map(str::trim) {
+        if s.is_empty() || !STATUSES.contains(&s) {
+            return Err(format!("unknown status: {s}"));
+        }
+        if !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    if out.len() > 6 {
+        return Err("at most 6 statuses".into());
+    }
+    Ok(out)
+}
+
+fn q_ok(q: &str) -> Option<String> {
+    let q = q.trim();
+    (!q.is_empty() && q.chars().count() <= MAX_Q).then(|| q.to_string())
+}
+
+impl IssueFilter {
+    pub fn from_query(q: &std::collections::HashMap<String, String>) -> Result<Self, String> {
+        let mut f = IssueFilter::default();
+        for (k, v) in q {
+            match k.as_str() {
+                "status" => f.status = statuses(v)?,
+                "assignee" => {
+                    let a = v.trim();
+                    if a != "you" && a.parse::<i64>().is_err() {
+                        return Err("assignee must be you or an agent id".into());
+                    }
+                    f.assignee = Some(a.to_string());
+                }
+                "label" => f.label = Some(v.trim().parse().map_err(|_| "label must be an id".to_string())?),
+                "run" => f.run = matches!(v.trim(), "1" | "true"),
+                "q" => {
+                    if v.trim().is_empty() {
+                        return Err("q is 1..80 characters".into());
+                    }
+                    f.q = Some(q_ok(v).ok_or("q is 1..80 characters")?);
+                }
+                // Paging and the counts switch are handled by the endpoint, not the filter.
+                "limit" | "before" => {}
+                _ => return Err(format!("unknown filter: {k}")),
+            }
+        }
+        Ok(f)
+    }
+
+    /// Strict: what a saved view may store.
+    pub fn from_json(v: &serde_json::Value) -> Result<Self, String> {
+        let o = v.as_object().ok_or("the view query must be an object")?;
+        let mut f = IssueFilter::default();
+        for (k, x) in o {
+            match k.as_str() {
+                "status" => {
+                    let s = x.as_str().ok_or("status must be a comma string")?;
+                    f.status = statuses(s)?;
+                }
+                "assignee" => {
+                    let a = x.as_str().ok_or("assignee must be text")?.trim().to_string();
+                    if a != "you" && a.parse::<i64>().is_err() {
+                        return Err("assignee must be you or an agent id".into());
+                    }
+                    f.assignee = Some(a);
+                }
+                "label" => f.label = Some(x.as_i64().ok_or("label must be an id")?),
+                "run" => f.run = x.as_bool().ok_or("run must be true or false")?,
+                "q" => {
+                    let q = x.as_str().ok_or("q must be text")?;
+                    if q.trim().is_empty() {
+                        return Err("q is 1..80 characters".into());
+                    }
+                    f.q = Some(q_ok(q).ok_or("q is 1..80 characters")?);
+                }
+                _ => return Err(format!("unknown view key: {k}")),
+            }
+        }
+        Ok(f)
+    }
+
+    /// Lenient: a stored view whose label or agent was deleted keeps its other filters.
+    pub fn sanitize(c: &Connection, v: &serde_json::Value) -> Self {
+        let Ok(mut f) = IssueFilter::from_json(v) else { return IssueFilter::default() };
+        if let Some(a) = &f.assignee {
+            if a != "you" && db::get_agent(c, a.parse().unwrap_or(0)).ok().flatten().is_none() {
+                f.assignee = None;
+            }
+        }
+        if let Some(id) = f.label {
+            if crate::labels::get(c, id).ok().flatten().is_none() {
+                f.label = None;
+            }
+        }
+        f
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut o = serde_json::Map::new();
+        if !self.status.is_empty() {
+            o.insert("status".into(), serde_json::json!(self.status.join(",")));
+        }
+        if let Some(a) = &self.assignee {
+            o.insert("assignee".into(), serde_json::json!(a));
+        }
+        if let Some(l) = self.label {
+            o.insert("label".into(), serde_json::json!(l));
+        }
+        if self.run {
+            o.insert("run".into(), serde_json::json!(true));
+        }
+        if let Some(q) = &self.q {
+            o.insert("q".into(), serde_json::json!(q));
+        }
+        serde_json::Value::Object(o)
+    }
+
+    /// Binds every value; the caller numbers nothing.
+    pub fn where_sql(&self, args: &mut Vec<rusqlite::types::Value>) -> String {
+        use rusqlite::types::Value;
+        let mut c: Vec<String> = vec![];
+        if !self.status.is_empty() {
+            let mut marks = vec![];
+            for s in &self.status {
+                marks.push(format!("?{}", args.len() + 1));
+                args.push(Value::Text(s.clone()));
+            }
+            c.push(format!("i.status IN ({})", marks.join(",")));
+        }
+        if let Some(a) = &self.assignee {
+            if a == "you" {
+                c.push("i.assignee_agent IS NULL".into());
+            } else {
+                c.push(format!("i.assignee_agent=?{}", args.len() + 1));
+                args.push(Value::Integer(a.parse().unwrap_or(-1)));
+            }
+        }
+        if self.run {
+            c.push("EXISTS (SELECT 1 FROM jobs j WHERE j.issue_id=i.id AND j.kind='agent_run' AND j.state IN ('queued','running'))".into());
+        }
+        if let Some(l) = self.label {
+            c.push(format!("EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id=i.id AND il.label_id=?{})", args.len() + 1));
+            args.push(Value::Integer(l));
+        }
+        if let Some(q) = &self.q {
+            let p = like_pattern(q);
+            let n = args.len() + 1;
+            c.push(format!("(i.title LIKE ?{n} ESCAPE '\\' OR i.description LIKE ?{} ESCAPE '\\')", n + 1));
+            args.push(Value::Text(p.clone()));
+            args.push(Value::Text(p));
+        }
+        if c.is_empty() { "1".into() } else { c.join(" AND ") }
+    }
+}
 
 pub fn valid_slug(s: &str) -> bool {
     (2..=32).contains(&s.len()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && !s.starts_with('-') && !s.ends_with('-')

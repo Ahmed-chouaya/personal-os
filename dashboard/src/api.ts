@@ -154,6 +154,19 @@ export interface Issue {
   opportunity_id: number | null
 }
 
+/** v5 labels: a tag on issues. */
+export interface Label { id: number; name: string; color: string; open_issues?: number }
+
+/** A page of issues; `next` is the cursor for "Load more" (null = no more). */
+export interface IssuePage { items: IssueRow[]; next: number | null }
+export type IssueRow = Issue & { labels: Label[] }
+
+export interface IssueCounts { all: number; open: number; inbox: number; running: number; you: number }
+
+/** A saved view's filter: exactly the issue-list parameters the daemon accepts. */
+export interface ViewQuery { status?: string; assignee?: string | number; label?: number; run?: boolean; q?: string }
+export interface SavedView { id: number; name: string; query: ViewQuery; mode: 'list' | 'board'; position: number }
+
 /** A repo the daemon mirrors and hands to a run as a sanitized checkout. */
 export interface Project {
   id: number
@@ -200,6 +213,7 @@ export interface IssueDetail {
   runs: Job[]
   deliverables: Deliverable[]
   events: (LogEvent & { issue_id?: number })[]
+  labels: Label[]
 }
 
 export interface Tool {

@@ -7,7 +7,10 @@ Personal OS is a background program (the daemon `posd`) on the author's PC. It w
 The left rail switches pages. Most pages have a list column, a main view, and sometimes a details panel on the right.
 
 - **Work** (start page): issues, the units of work the agents run.
-  - The sidebar filters: Inbox (issues in review), Running (a run is queued or active), All issues, My issues (assigned to you). Agent names sit below.
+  - The sidebar filters: Inbox (issues in review), Running (a run is queued or active), All issues, My issues (assigned to you), then your **saved views**. The counts are over every issue, not the loaded page. Agent names sit below.
+  - **Paging:** the list loads 50 at a time; **Load more** follows the cursor. A daemon update refreshes the first page and keeps the pages you loaded.
+  - **Board:** the List/Board button (or **B**) shows columns by status (To do, In progress, In review, Blocked, Done), each paged on its own. A card's status control moves it; moving a card to Done or Cancelled while a run is active is refused, so a click never stops an agent silently. Cancelled issues stay in List.
+  - **Labels:** tags on issues, shown on rows, cards and the issue page. Click a label on an issue to add or remove it; filter the list by one from the header. **Save this view…** in the sidebar stores the current filters and layout (list or board); a saved view can be renamed or deleted there, and its counts stay correct after a reload.
   - **New issue:** a title, a brief the agent reads, and who it is for. Assigning an agent starts a run immediately.
   - **Issue page:** description, status, assignee and priority (changing any of them is one click), **Run**, the cost of its runs so far, and the activity: your comments, each run with its live steps and the agent's reply, the files it wrote, and status changes.
   - **Comments** reach the next run, with up to 4 attachments each (images, PDFs, text and video), the newest 20 files in total. A comment written by an agent run is labelled **Agent**, and each run shows the agent that produced it, never yours.
@@ -76,6 +79,7 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - **I:** Inbox (Work, filtered to issues in review)
   - **S:** Settings
   - **V:** Overview, **J:** Jobs and **O:** Opportunities still work for the Help › System pages.
+- **B (on Work):** switch between List and Board, unless you are typing.
 - **J / K** or **↑ / ↓:** move through a list. **Enter** opens. **Esc** closes or goes back.
 - **On the selected item:**
   - **A:** accept. For a post, it opens the schedule form; nothing is published until you confirm there.

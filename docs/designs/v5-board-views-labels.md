@@ -1,6 +1,7 @@
 # v5 phase 2 follow-up: labels, saved views, a paged board
 
-* **Status:** Draft 3: integration and security reviews resolved. Needs the author's go.
+* **Status:** Built 2026-12-04. Integration and security reviews resolved. `cargo test` 96, `npm
+  run e2e` 27.
 * **Why:** `GET /issues` returns every issue and the Work page renders them all. Labels do not
   exist, so the only filters are status and assignee, and nothing survives a reload. The roadmap
   puts the server-paged table and board here, before issues reach a few thousand.

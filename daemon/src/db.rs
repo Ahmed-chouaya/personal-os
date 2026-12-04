@@ -95,6 +95,30 @@ CREATE TABLE IF NOT EXISTS run_tokens(
 CREATE INDEX IF NOT EXISTS run_tokens_job ON run_tokens(job_id);
 ";
 
+/// Migration v4 (additive): labels, their links, and saved views. One copy, executed by v1's
+/// baseline and by the v4 step, so a fresh install and an upgrade cannot drift.
+pub const V4_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS labels(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  name_key TEXT NOT NULL UNIQUE,
+  color TEXT NOT NULL DEFAULT 'gray'
+    CHECK(color IN ('gray','red','orange','yellow','green','blue','purple','pink')),
+  created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS issue_labels(
+  issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+  label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
+  PRIMARY KEY(issue_id, label_id));
+CREATE INDEX IF NOT EXISTS issue_labels_label ON issue_labels(label_id);
+CREATE TABLE IF NOT EXISTS views(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  query TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'list' CHECK(mode IN ('list','board')),
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+";
+
 /// User-editable settings with defaults. Values are stored as text.
 pub const SETTINGS: &[(&str, &str)] = &[
     ("weekly_threshold", "30"),
@@ -135,14 +159,20 @@ pub enum Step {
 }
 
 /// (version, step, touches data). Versions are strictly increasing from 1.
-pub const MIGRATIONS: &[(i64, Step, bool)] = &[(1, Step::Fn(v1), true), (2, Step::Fn(v2), true), (3, Step::Fn(v3), false)];
+pub const MIGRATIONS: &[(i64, Step, bool)] = &[
+    (1, Step::Fn(v1), true),
+    (2, Step::Fn(v2), true),
+    (3, Step::Fn(v3), false),
+    (4, Step::Fn(v4), false),
+];
 
 pub fn target_version() -> i64 {
     MIGRATIONS.last().map(|m| m.0).unwrap_or(0)
 }
 
 fn pragmas(c: &Connection) {
-    let _ = c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=30000;");
+    // Foreign keys are off by default in SQLite; labels-only links should never dangle.
+    let _ = c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=30000; PRAGMA foreign_keys=ON;");
 }
 
 fn version(c: &Connection) -> i64 {
@@ -169,6 +199,7 @@ fn add_column(c: &Connection, table: &str, column: &str, decl: &str) -> rusqlite
 /// v1: the schema (frozen here) plus every pre-v5 column and the idempotent seeds.
 fn v1(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(SCHEMA)?;
+    c.execute_batch(V4_SCHEMA)?;
     for (table, column, decl) in [
         ("jobs", "thread_id", "INTEGER"),
         ("actions", "creative_job_id", "INTEGER"),
@@ -266,6 +297,28 @@ fn v3(c: &Connection) -> rusqlite::Result<()> {
         add_column(c, table, column, decl)?;
     }
     Ok(())
+}
+
+/// v4: labels, issue labels and saved views (schema only; also in v1's baseline).
+fn v4(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(V4_SCHEMA)
+}
+
+/// A rollback-safe unit on the shared connection. A bare BEGIN that returns early would leave the
+/// one long-lived connection inside a transaction, silently losing every later write; a savepoint
+/// rolls back on any error and releases on success.
+pub fn tx<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+    c.execute_batch("SAVEPOINT pos_tx").map_err(|e| e.to_string())?;
+    match f(c) {
+        Ok(v) => {
+            c.execute_batch("RELEASE pos_tx").map_err(|e| e.to_string())?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK TO pos_tx; RELEASE pos_tx");
+            Err(e)
+        }
+    }
 }
 
 /// Runs the steps above `from`. The caller holds the write transaction.
@@ -671,6 +724,43 @@ pub fn row_issue(r: &rusqlite::Row) -> rusqlite::Result<Issue> {
     })
 }
 
+/// One keyset page of issues, `limit + 1` fetched so `next` is exact. Labels are filled by the API.
+pub fn issue_page(c: &Connection, f: &crate::issues::IssueFilter, limit: i64, before: Option<i64>) -> rusqlite::Result<(Vec<Issue>, Option<i64>)> {
+    let mut args: Vec<rusqlite::types::Value> = vec![];
+    let mut cond = f.where_sql(&mut args);
+    if let Some(b) = before {
+        cond.push_str(&format!(" AND i.id < ?{}", args.len() + 1));
+        args.push(rusqlite::types::Value::Integer(b));
+    }
+    let lim = limit.clamp(1, crate::issues::MAX_PAGE);
+    let sql = format!("{ISSUE_SELECT} FROM issues i WHERE {cond} ORDER BY i.id DESC LIMIT ?{}", args.len() + 1);
+    args.push(rusqlite::types::Value::Integer(lim + 1));
+    let mut st = c.prepare(&sql)?;
+    let mut items: Vec<Issue> = st.query_map(rusqlite::params_from_iter(args), row_issue)?.collect::<Result<_, _>>()?;
+    let next = if items.len() as i64 > lim {
+        items.pop();
+        items.last().map(|i| i.id)
+    } else {
+        None
+    };
+    Ok((items, next))
+}
+
+/// The sidebar's numbers, over the whole table (with the filter applied).
+pub fn issue_counts(c: &Connection, f: &crate::issues::IssueFilter) -> rusqlite::Result<(i64, i64, i64, i64, i64)> {
+    let mut args: Vec<rusqlite::types::Value> = vec![];
+    let cond = f.where_sql(&mut args);
+    let sql = format!(
+        "SELECT count(*),
+                coalesce(sum(i.status NOT IN ('done','cancelled')),0),
+                coalesce(sum(i.status='in_review'),0),
+                coalesce(sum(EXISTS (SELECT 1 FROM jobs j WHERE j.issue_id=i.id AND j.kind='agent_run' AND j.state IN ('queued','running'))),0),
+                coalesce(sum(i.assignee_agent IS NULL AND i.status NOT IN ('done','cancelled')),0)
+         FROM issues i WHERE {cond}"
+    );
+    c.query_row(&sql, rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+}
+
 pub fn issues(c: &Connection, cond: &str, p: impl rusqlite::Params) -> rusqlite::Result<Vec<Issue>> {
     let mut st = c.prepare(&format!("{ISSUE_SELECT} FROM issues i WHERE {cond} ORDER BY i.id DESC"))?;
     st.query_map(p, row_issue)?.collect()
@@ -793,6 +883,7 @@ fn transcript_result(data: &Path, job: i64) -> Option<(String, bool)> {
 #[cfg(test)]
 pub fn mem() -> Connection {
     let c = Connection::open_in_memory().unwrap();
+    pragmas(&c);
     let _ = c.execute_batch("PRAGMA user_version = 0;");
     // The real steps, so tests see the same schema and version as a fresh install.
     let _ = apply(&c, 0);
@@ -844,6 +935,91 @@ mod tests {
         assert_eq!(projects, 0);
         assert!(!dir.join("backups").exists(), "an additive step needs no backup");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v4_restores_tables_a_v3_file_lacks() {
+        let dir = std::env::temp_dir().join(format!("posd-v4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("posd.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.execute_batch(V4_SCHEMA).unwrap();
+            // Exactly what a real v3 file has: no labels, links or views.
+            c.execute_batch("DROP TABLE views; DROP TABLE issue_labels; DROP TABLE labels; PRAGMA user_version=3;").unwrap();
+        }
+        let c = open_owner(&p).unwrap();
+        assert_eq!(schema_version(&c), (target_version(), target_version()));
+        for t in ["labels", "issue_labels", "views"] {
+            let n: i64 = c.query_row(&format!("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='{t}'"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{t} exists after v4");
+        }
+        assert!(!dir.join("backups").exists(), "v4 is additive: no backup");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn issue_pages_counts_and_filters_are_exact() {
+        let c = mem();
+        c.execute("INSERT INTO agents(slug,name,profile,created_at,updated_at) VALUES('a','A','none',1,1)", []).unwrap();
+        let agent = c.last_insert_rowid();
+        // 120 issues: every 3rd in_review, every 5th assigned to the agent.
+        for i in 0..120 {
+            let status = if i % 3 == 0 { "in_review" } else { "todo" };
+            let assignee = if i % 5 == 0 { Some(agent) } else { None };
+            c.execute("INSERT INTO issues(title,description,status,assignee_agent,created_at,updated_at) VALUES(?1,'',?2,?3,1,1)", params![format!("issue {i}"), status, assignee]).unwrap();
+        }
+        let id = crate::labels::create(&c, "Ops", None).unwrap();
+        let first: i64 = c.query_row("SELECT min(id) FROM issues", [], |r| r.get(0)).unwrap();
+        crate::labels::set_for_issue(&c, first, &[id]).unwrap();
+
+        let f = crate::issues::IssueFilter::default();
+        let (page, next) = issue_page(&c, &f, 50, None).unwrap();
+        assert_eq!(page.len(), 50);
+        assert!(next.is_some());
+        let (page2, next2) = issue_page(&c, &f, 50, next).unwrap();
+        assert_eq!(page2.len(), 50);
+        assert!(page2[0].id < page[49].id, "the second page starts strictly below");
+        let (page3, next3) = issue_page(&c, &f, 50, next2).unwrap();
+        assert_eq!(page3.len(), 20);
+        assert_eq!(next3, None, "the last page has no cursor");
+        // Exactly `limit` matches never yields an empty next page.
+        let fx = crate::issues::IssueFilter { status: vec!["in_review".into()], ..Default::default() };
+        let (p40, n40) = issue_page(&c, &fx, 40, None).unwrap();
+        assert_eq!((p40.len(), n40), (40, None));
+        // Filters and counts.
+        let fl = crate::issues::IssueFilter { label: Some(id), ..Default::default() };
+        assert_eq!(issue_page(&c, &fl, 50, None).unwrap().0.len(), 1);
+        let fy = crate::issues::IssueFilter { assignee: Some("you".into()), ..Default::default() };
+        let (all, open, inbox, running, you) = issue_counts(&c, &f).unwrap();
+        assert_eq!((all, open, you), (120, 120, issue_page(&c, &fy, 200, None).unwrap().0.len() as i64));
+        assert_eq!(inbox, 40);
+        assert_eq!(running, 0);
+        // A deleted label filters to an empty page rather than an error.
+        crate::labels::delete(&c, id).unwrap();
+        assert_eq!(issue_page(&c, &fl, 50, None).unwrap().0.len(), 0);
+    }
+
+    #[test]
+    fn tx_rolls_back_every_statement_on_an_error() {
+        let c = mem();
+        c.execute("INSERT INTO issues(title,created_at,updated_at) VALUES('x',1,1)", []).unwrap();
+        let issue = c.last_insert_rowid();
+        let label = crate::labels::create(&c, "Ops", None).unwrap();
+        let e = tx(&c, |c| {
+            c.execute("UPDATE issues SET status='blocked' WHERE id=?1", [issue]).unwrap();
+            crate::labels::set_for_issue(c, issue, &[label]).unwrap();
+            Err::<(), String>("boom".into())
+        })
+        .unwrap_err();
+        assert_eq!(e, "boom");
+        assert_eq!(get_issue(&c, issue).unwrap().unwrap().status, "todo", "the update rolled back");
+        assert!(crate::labels::for_issue(&c, issue).unwrap().is_empty(), "the link rolled back");
+        // The connection is usable and not stuck in a transaction.
+        c.execute("UPDATE issues SET status='done' WHERE id=?1", [issue]).unwrap();
+        assert_eq!(get_issue(&c, issue).unwrap().unwrap().status, "done");
     }
 
     #[test]

@@ -177,7 +177,7 @@ export default function App() {
   )
 }
 
-const SHORTCUTS: [string, string][] = [['Ctrl K', 'Search and commands; Tab switches to asking the chat'], ['Ctrl J', 'Ask your chief of staff (anywhere)'], ['G then W T P C I S', 'Go to Work, Team, Projects, Chat, Inbox (Work) or Settings'], ['J K or ↑ ↓', 'Move through a list'], ['Esc', 'Close or go back'], ['A', 'Accept the selected item, or open its schedule form'], ['E', 'Edit before accepting'], ['R', 'Reject, with an optional reason'], ['U  N', 'Mark a result useful or not useful'], ['?', 'This sheet']]
+const SHORTCUTS: [string, string][] = [['Ctrl K', 'Search and commands; Tab switches to asking the chat'], ['Ctrl J', 'Ask your chief of staff (anywhere)'], ['G then W T P C I S', 'Go to Work, Team, Projects, Chat, Inbox (Work) or Settings'], ['B', 'On Work: switch between the list and the board'], ['J K or ↑ ↓', 'Move through a list'], ['Esc', 'Close or go back'], ['A', 'Accept the selected item, or open its schedule form'], ['E', 'Edit before accepting'], ['R', 'Reject, with an optional reason'], ['U  N', 'Mark a result useful or not useful'], ['?', 'This sheet']]
 
 /** Help: the old pages live under System (v5 §3). */
 function Help({ nav }: { nav: Nav }) {
