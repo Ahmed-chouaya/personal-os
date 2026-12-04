@@ -301,6 +301,36 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await expect(screen.getByText('The old pages (Overview, Needs you, Jobs, Timeline, Opportunities, the research inbox) are still here, under System above.')).toBeVisible()
   })
 
+  test('a project review runs on a sanitized copy and becomes an issue; an opportunity promotes', async ({ app, screen }) => {
+    await call(app.baseUrl, '/settings', 'PUT', { model: 'sonnet' })
+    const settings = await call(app.baseUrl, '/settings')
+    const created = await call(app.baseUrl, '/projects', 'POST', { name: 'Hello', slug: 'hello', source: `${settings.projects_root}/hello` })
+    const p = await until(async () => (await call(app.baseUrl, '/projects')).find((x: { id: number }) => x.id === created.id), 'the project')
+    expect(p.kind).toBe('local')
+    const dup = await fetch(`${app.baseUrl}/api/projects`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Hello', slug: 'hello', source: `${settings.projects_root}/hello` }) })
+    expect(dup.status).toBe(409)
+    await call(app.baseUrl, `/projects/${p.id}/review`, 'POST')
+    const issue = await until(async () => (await call(app.baseUrl, '/issues')).find((i: { project_id: number | null }) => i.project_id === p.id), 'the review issue')
+    const d = await until(async () => {
+      const d = await call(app.baseUrl, `/issues/${issue.id}`)
+      return d.runs.some((j: { state: string }) => j.state === 'succeeded') && d
+    }, 'the review run')
+    expect(d.issue.status).toBe('in_review')
+    expect(d.runs.at(-1).project_id).toBe(p.id)
+    // A project with an open issue cannot be removed.
+    const del = await fetch(`${app.baseUrl}/api/projects/${p.id}/delete`, { method: 'POST', headers: { 'X-POS': '1' } })
+    expect(del.status).toBe(409)
+    // An opportunity promotes once, and the issue is linked.
+    const o = await call(app.baseUrl, '/opportunities', 'POST', { title: 'A new partnership' })
+    const promoted = await call(app.baseUrl, `/opportunities/${o.id}/promote`, 'POST')
+    const promoted2 = await fetch(`${app.baseUrl}/api/opportunities/${o.id}/promote`, { method: 'POST', headers: { 'X-POS': '1' } })
+    expect(promoted2.status).toBe(409)
+    const opp = (await call(app.baseUrl, '/opportunities')).find((x: { id: number }) => x.id === o.id)
+    expect(opp.issue_id).toBe(promoted.id)
+    await app.open('/#/projects')
+    await expect(screen.getByText('Hello', { exact: true }).first()).toBeVisible()
+  })
+
   test('the command palette searches, and Tab switches to asking the chat', async ({ app, screen, browser }) => {
     await app.open('/#/home')
     await browser.keyboard.press('Control+k')

@@ -5,7 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
-import { api, ago, type Agent, type Comment, type Issue, type IssueDetail, type Job, type LogEvent } from '../api'
+import { api, ago, type Agent, type Comment, type Issue, type IssueDetail, type Job, type LogEvent, type Project } from '../api'
 import { Deliverables } from '../parts'
 import type { PageProps } from '../App'
 import { Column, GroupLabel, Header, ListItem } from '../shell'
@@ -28,6 +28,7 @@ export default function Work({ tick, nav, param, status: _s, runSteps }: PagePro
   const [filter, setFilter] = useState<Filter>('all')
   const issues = useFetch<Issue[]>(`/issues${filter === 'you' ? '?assignee=you' : ''}`, tick)
   const agents = useFetch<Agent[]>('/agents', tick)
+  const projects = useFetch<Project[]>('/projects', tick)
   const fromUrl = param && /^\d+$/.test(param) ? Number(param) : null
   const [sel, setSel] = useState<number | null>(fromUrl)
   const [creating, setCreating] = useState(false)
@@ -65,8 +66,8 @@ export default function Work({ tick, nav, param, status: _s, runSteps }: PagePro
           <Button variant="outline" size="sm" onClick={() => { setCreating(true); setSel(null) }}><Plus className="size-4" />New issue</Button>
         </Header>
         <div className="flex-1 overflow-auto">
-          {creating ? <NewIssue agents={agents.data ?? []} onDone={id => { setCreating(false); setSel(id); nav(`work/${id}`) }} />
-            : sel !== null ? <IssueView key={sel} id={sel} tick={tick} runSteps={runSteps} agents={agents.data ?? []} nav={nav} />
+          {creating ? <NewIssue agents={agents.data ?? []} projects={projects.data ?? []} onDone={id => { setCreating(false); setSel(id); nav(`work/${id}`) }} />
+            : sel !== null ? <IssueView key={sel} id={sel} tick={tick} runSteps={runSteps} agents={agents.data ?? []} projects={projects.data ?? []} nav={nav} />
             : <Section f={issues}>{() => list.length === 0
               ? <Empty title={filter === 'inbox' ? 'Nothing waits for your review.' : filter === 'running' ? 'No agent is running.' : 'No issues yet.'}>Ask the chat for something, and accept its “Create it” card. Or <button type="button" className="underline" onClick={() => setCreating(true)}>open an issue yourself</button>.</Empty>
               : <ul className="divide-y">
@@ -94,7 +95,7 @@ export default function Work({ tick, nav, param, status: _s, runSteps }: PagePro
 }
 
 /** One issue: description, activity, agent runs and files, comment box, properties. */
-function IssueView({ id, tick, runSteps, agents, nav }: { id: number; tick: number; runSteps: Record<number, { id?: string; tool?: string; detail?: string; state?: string }[]>; agents: Agent[]; nav: (p: string) => void }) {
+function IssueView({ id, tick, runSteps, agents, projects, nav }: { id: number; tick: number; runSteps: Record<number, { id?: string; tool?: string; detail?: string; state?: string }[]>; agents: Agent[]; projects: Project[]; nav: (p: string) => void }) {
   const d = useFetch<IssueDetail>(`/issues/${id}`, tick)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -138,6 +139,8 @@ function IssueView({ id, tick, runSteps, agents, nav }: { id: number; tick: numb
           <span>{STATUS[issue.status]?.[0] ?? issue.status}</span>
           {issue.private === 1 && <Badge variant="secondary">private</Badge>}
           {issue.run_state !== 'none' && <Badge variant="secondary">{issue.run_state === 'running' ? 'run active' : 'run queued'}</Badge>}
+          {issue.project_id !== null && <a className="underline decoration-dotted" href="#/projects" title="This run works on a copy of the project">{projects.find(p => p.id === issue.project_id)?.name ?? 'project removed'}</a>}
+          {issue.opportunity_id !== null && <span>from an opportunity</span>}
         </div>
         <h2 className="mt-1 text-2xl font-semibold tracking-tight text-balance">{issue.title}</h2>
         {issue.description && <p className="mt-2 whitespace-pre-wrap text-[15px] leading-7 text-foreground/90">{issue.description}</p>}
@@ -159,6 +162,10 @@ function IssueView({ id, tick, runSteps, agents, nav }: { id: number; tick: numb
           <SelectContent><SelectItem value="you">You</SelectItem>{agents.map(a => <SelectItem key={a.id} value={String(a.id)} disabled={a.available === false}>{a.name}{a.available === false ? ' (unavailable)' : ''}</SelectItem>)}</SelectContent></Select>
         <Select value={issue.priority} onValueChange={v => patch({ priority: v })}><SelectTrigger className="h-8 w-32" aria-label="Priority"><SelectValue /></SelectTrigger>
           <SelectContent>{PRIORITY.map(p => <SelectItem key={p} value={p}>{p}</SelectItem>)}</SelectContent></Select>
+        <Select value={issue.project_id === null ? 'none' : String(issue.project_id)} onValueChange={v => patch({ project_id: v === 'none' ? null : Number(v) })} disabled={running}>
+          <SelectTrigger className="h-8 w-44" aria-label="Project"><SelectValue /></SelectTrigger>
+          <SelectContent><SelectItem value="none">No project</SelectItem>{projects.map(p => <SelectItem key={p.id} value={String(p.id)}>{p.name}</SelectItem>)}</SelectContent>
+        </Select>
         {agent && issue.assignee_agent !== null && <Button size="sm" disabled={busy || running} onClick={() => act(() => api(`/issues/${id}/run`, 'POST'))}><Play className="size-4" />Run</Button>}
         {issue.status === 'done' || issue.status === 'cancelled' ? null : null}
         <span className="flex-1" />
@@ -224,16 +231,17 @@ function Timeline({ detail, runSteps, nav: _nav }: { detail: IssueDetail; runSte
 }
 
 /** Create an issue: title, brief, agent. An agent assignee starts a run. */
-function NewIssue({ agents, onDone }: { agents: Agent[]; onDone: (id: number) => void }) {
+function NewIssue({ agents, projects, onDone }: { agents: Agent[]; projects: Project[]; onDone: (id: number) => void }) {
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [assignee, setAssignee] = useState<string>('you')
+  const [project, setProject] = useState('none')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const submit = () => {
     if (!title.trim()) return
     setBusy(true); setErr(null)
-    api<{ id: number }>('/issues', 'POST', { title, description, assignee: assignee === 'you' ? null : Number(assignee) })
+    api<{ id: number }>('/issues', 'POST', { title, description, assignee: assignee === 'you' ? null : Number(assignee), project_id: project === 'none' ? null : Number(project) })
       .then(r => { toast.success(assignee === 'you' ? 'Issue created' : 'Issue created, run queued'); onDone(r.id) }, e => setErr(friendlyError(String(e.message)))).finally(() => setBusy(false))
   }
   return (
@@ -246,6 +254,10 @@ function NewIssue({ agents, onDone }: { agents: Agent[]; onDone: (id: number) =>
         <Select value={assignee} onValueChange={setAssignee}><SelectTrigger aria-label="Assigned to" className="w-64"><SelectValue /></SelectTrigger>
           <SelectContent><SelectItem value="you">You</SelectItem>{agents.map(a => <SelectItem key={a.id} value={String(a.id)} disabled={a.available === false}>{a.emoji} {a.name}{a.available === false ? ' (unavailable)' : ''}</SelectItem>)}</SelectContent></Select>
         <p className="text-xs text-muted-foreground">Assigning an agent starts a run straight away.</p></div>
+      <div className="flex flex-col gap-2"><label className="text-sm font-medium">Project <span className="font-normal text-muted-foreground">(optional)</span></label>
+        <Select value={project} onValueChange={setProject}><SelectTrigger aria-label="Project" className="w-64"><SelectValue /></SelectTrigger>
+          <SelectContent><SelectItem value="none">No project</SelectItem>{projects.map(p => <SelectItem key={p.id} value={String(p.id)}>{p.name}</SelectItem>)}</SelectContent></Select>
+        <p className="text-xs text-muted-foreground">A run gets a disposable copy of its branch, never your working tree.</p></div>
       {err && <p role="alert" className="text-sm text-bad">{err}</p>}
       <div className="flex gap-2"><Button onClick={submit} disabled={busy || !title.trim()}>Create</Button><span className="flex-1" /><Button variant="ghost" onClick={() => location.hash = '/work'}>Cancel</Button></div>
     </div>

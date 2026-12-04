@@ -17,6 +17,7 @@ import Opportunities from './pages/Opportunities'
 import Settings from './pages/Settings'
 import Work from './pages/Work'
 import Team from './pages/Team'
+import Projects from './pages/Projects'
 
 export type Nav = (path: string) => void
 export type RunStep = { id?: string; tool?: string; detail?: string; state?: string }
@@ -151,6 +152,7 @@ export default function App() {
           <div className="flex min-h-0 flex-1">
             {page === 'work' && <Work {...props} />}
             {page === 'team' && <Team {...props} />}
+            {page === 'projects' && <Projects {...props} />}
             {page === 'help' && <Help nav={nav} />}
             {page === 'overview' && <Overview {...props} />}
             {page === 'home' && <Home {...props} />}
@@ -175,7 +177,7 @@ export default function App() {
   )
 }
 
-const SHORTCUTS: [string, string][] = [['Ctrl K', 'Search and commands; Tab switches to asking the chat'], ['Ctrl J', 'Ask your chief of staff (anywhere)'], ['G then W T C I S', 'Go to Work, Team, Chat, Inbox (Work) or Settings'], ['J K or ↑ ↓', 'Move through a list'], ['Esc', 'Close or go back'], ['A', 'Accept the selected item, or open its schedule form'], ['E', 'Edit before accepting'], ['R', 'Reject, with an optional reason'], ['U  N', 'Mark a result useful or not useful'], ['?', 'This sheet']]
+const SHORTCUTS: [string, string][] = [['Ctrl K', 'Search and commands; Tab switches to asking the chat'], ['Ctrl J', 'Ask your chief of staff (anywhere)'], ['G then W T P C I S', 'Go to Work, Team, Projects, Chat, Inbox (Work) or Settings'], ['J K or ↑ ↓', 'Move through a list'], ['Esc', 'Close or go back'], ['A', 'Accept the selected item, or open its schedule form'], ['E', 'Edit before accepting'], ['R', 'Reject, with an optional reason'], ['U  N', 'Mark a result useful or not useful'], ['?', 'This sheet']]
 
 /** Help: the old pages live under System (v5 §3). */
 function Help({ nav }: { nav: Nav }) {
@@ -201,7 +203,7 @@ function Help({ nav }: { nav: Nav }) {
           <p><strong>Team</strong> lists the agents. Built-in agents (Chief of staff, Studio) cannot be deleted; everything else you can create, edit and remove.</p>
           <p><strong>Chat</strong> talks to your chief of staff. It has no tools; it proposes issues, research, posts and studio work, and each one runs only when you click it.</p>
           <p>The old pages (Overview, Needs you, Jobs, Timeline, Opportunities, the research inbox) are still here, under System above.</p>
-          <p className="text-muted-foreground">Keyboard: G then W, T or C for the main pages; Ctrl K for search and commands; Ctrl J to ask.</p>
+          <p className="text-muted-foreground">Keyboard: G then W, T, P or C for the main pages; Ctrl K for search and commands; Ctrl J to ask.</p>
         </div>
       </section>
     </>

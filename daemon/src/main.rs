@@ -8,6 +8,7 @@ mod issues;
 mod models;
 mod ocsandbox;
 mod pos;
+mod projects;
 mod runner;
 mod sched;
 mod studio;
@@ -71,6 +72,12 @@ impl App {
         self.file("goals")
     }
     pub fn projects_root(&self, c: &rusqlite::Connection) -> PathBuf {
+        // A test harness can point the whole feature at a temporary folder.
+        if let Ok(p) = std::env::var("POS_PROJECTS_ROOT") {
+            if !p.trim().is_empty() {
+                return PathBuf::from(p.trim());
+            }
+        }
         let s = db::setting(c, "projects_root");
         if s.trim().is_empty() { home().join("Projects") } else { PathBuf::from(s.trim()) }
     }
@@ -218,7 +225,14 @@ async fn scheduler(app: Arc<App>) {
                         // At most one job per pass; preconditions that fail advance the row and the next one gets a turn.
                         for _ in 0..autopilots::KINDS.len() {
                             let Some(a) = autopilots::due(&c, now).ok().flatten() else { break };
-                            let Some(d) = sched::candidate(&c, &a.kind, now, &app.goals(), &app.projects_root(&c), &gh) else {
+                            // An eng_review autopilot with a project does not wait for a live repo:
+                            // its run works in the project's checkout.
+                            let d = if a.kind == "eng_review" && a.project_id.is_some() {
+                                Some(sched::Due { kind: "eng_review", title: "Engineering review".into(), topic: None })
+                            } else {
+                                sched::candidate(&c, &a.kind, now, &app.goals(), &app.projects_root(&c), &gh)
+                            };
+                            let Some(d) = d else {
                                 autopilots::skip(&c, &a, now);
                                 continue;
                             };
@@ -247,10 +261,12 @@ async fn scheduler(app: Arc<App>) {
                                         Some(i) => i,
                                         None => {
                                             let short = format!("Autopilot run for the {} department. Its brief is the run's focus.", sched::department(&a.kind));
-                                            c.execute("INSERT INTO issues(title,description,status,priority,assignee_agent,created_at,updated_at) VALUES(?1,?2,'todo','none',?3,?4,?4)", params![title, short, agent.id, now]).map(|_| c.last_insert_rowid()).unwrap_or(0)
+                                            c.execute("INSERT INTO issues(title,description,status,priority,assignee_agent,project_id,created_at,updated_at) VALUES(?1,?2,'todo','none',?3,?4,?5,?5)", params![title, short, agent.id, a.project_id, now]).map(|_| c.last_insert_rowid()).unwrap_or(0)
                                         }
                                     };
                                     if issue == 0 { continue; }
+                                    // The autopilot's current project is what the run reviews.
+                                    let _ = c.execute("UPDATE issues SET project_id=?1 WHERE id=?2", params![a.project_id, issue]);
                                     if let Ok(job) = issues::enqueue_run(&c, issue, "auto") {
                                         let focus = format!("Autopilot: {}\n\n{public}", d.title);
                                         let _ = c.execute("UPDATE jobs SET autopilot_id=?1, prompt=?2 WHERE id=?3", params![a.id, focus, job]);
@@ -456,11 +472,33 @@ async fn worker(app: Arc<App>) {
                         None
                     };
                     let public = sched::section(&app.goals(), "Public profile");
-                    (issues::brief(&c, issue, agent, &public, private.as_deref()), issues::expand_skills(agent, &studio::enabled_skill_slugs(&app.data)))
+                    // A project issue gets its checkout named in the brief; a missing mirror fails
+                    // the run before anything is prepared.
+                    let project = match job.project_id {
+                        Some(id) => match db::project(&c, id) {
+                            Ok(Some(p)) => match projects::resolve(&app.data, &p) {
+                                Ok(sha) => Some((p.name, sha)),
+                                Err(e) => {
+                                    *app.running.lock().unwrap() = None;
+                                    finish(&app, &job, runner::Outcome::Crashed(e, runner::RunResult::default()));
+                                    app.notify();
+                                    continue;
+                                }
+                            },
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    (issues::brief_for(&c, issue, agent, &public, private.as_deref(), project), issues::expand_skills(agent, &studio::enabled_skill_slugs(&app.data)))
                 }
                 None => (String::new(), Vec::new()),
             };
-            // An agent run gets the whole brief on stdin (spec §2.3).
+            // An agent run gets the whole brief on stdin (spec §2.3). An autopilot's focus text
+            // survives as a section, so the scheduler's per-run ask reaches the agent.
+            let mut brief = brief;
+            if job.source == "auto" && !job.prompt.trim().is_empty() && job.prompt.trim() != issue_ctx.as_ref().map(|(i, _)| i.description.as_str()).unwrap_or("") {
+                brief.push_str(&format!("\n## This run's focus\n\n{}\n", job.prompt.trim()));
+            }
             prompt = brief.clone();
             let _ = c.execute("UPDATE jobs SET sent_prompt=?1 WHERE id=?2", params![prompt, job.id]);
             match studio::prepare(&app.data, &c, &job, &brief, &skills, oc) {
@@ -490,10 +528,15 @@ async fn worker(app: Arc<App>) {
             },
             _ => None,
         };
-        // eng_review works inside its repo (scheduler picked it under projects_root); everything else in its job folder.
-        let cwd = match (job.kind.as_str(), job.topic.as_deref()) {
-            ("eng_review", Some(r)) if Path::new(r).join(".git").exists() => PathBuf::from(r),
-            _ => sandbox.as_ref().map(|s| s.workspace.clone()).unwrap_or_else(|| dir.clone()),
+        // A project run works in its sanitized checkout, never the author's tree; eng_review
+        // (agentless, the legacy path) works inside its repo; everything else in its job folder.
+        let cwd = if job.project_id.is_some() {
+            sandbox.as_ref().map(|s| s.workspace.join("repo")).unwrap_or_else(|| dir.clone())
+        } else {
+            match (job.kind.as_str(), job.topic.as_deref()) {
+                ("eng_review", Some(r)) if Path::new(r).join(".git").exists() => PathBuf::from(r),
+                _ => sandbox.as_ref().map(|s| s.workspace.clone()).unwrap_or_else(|| dir.clone()),
+            }
         };
         // Record what actually ran, so the job page shows the engine and model for background jobs too.
         let _ = c.execute("UPDATE jobs SET model=?1, effort=?2 WHERE id=?3", params![model, effort, job.id]);

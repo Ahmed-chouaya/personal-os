@@ -19,7 +19,11 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - Built in: the **Chief of staff** (no tools, private context) and the **Studio** (workspace: shell, skills and files in a sandbox). Their slug, profile and private flag are fixed; their instructions and model are yours.
   - New agents: name, slug, instructions, model (empty = the Settings model), effort, profile (no tools, or workspace), private context, and skills (one by one or every enabled one).
   - An agent cannot be saved with private context and tools, and a workspace agent never receives private context. Editing is refused while it has a run queued or active.
-- **Chat:** ask for anything. The reply streams in word by word while the job runs, and **Stop** cancels the job on the daemon, so it stops using your subscription. A failed reply shows what went wrong in plain words, with **Try again**. Suggestions on an empty chat give a start.
+- **Projects:** repos an agent may review.
+  - **Add:** a name, a slug (lowercase letters, digits and dashes; 2 to 32), a source (a folder inside your projects folder, or `https://github.com/owner/repo`) and an optional branch. The daemon clones a private **mirror** of it into its own data folder; your working copy is never touched.
+  - **Review now** opens an issue and runs a workspace agent in a disposable copy of the branch's committed tree. The copy has no remote, no hooks and no credentials, so the agent can read the code but only hand back a patch in `outputs/`. Nothing is pushed.
+  - **Refresh** updates the mirror from the source (a background action; the dashboard keeps working). **Remove** deletes the mirror; it is refused while an issue using it is still open.
+  - A run on a project issue works in `repo/`, named with its commit in the brief. A **patch is code**: read it before you apply it.
 - **Help › System:** the earlier pages, unchanged: Overview (the map), Needs you (a ranked list of chat proposals, failures, results to score and runs waiting for review), the research Inbox, Jobs, Timeline and Opportunities.
 - **Inbox:** three views. To review opens the first result by default.
   - **To review:** results in a reading view, plus one question: was this useful? Answering shapes later work, and a research topic pauses after three "not useful" in a row. Drafts have "Schedule this" and "Copy text".
@@ -48,10 +52,10 @@ The left rail switches pages. Most pages have a list column, a main view, and so
 - **Timeline:** everything that happened, by day.
   - Filters: Outcomes (finished, failed, approved, posted), Done on its own, Done by you, Problems, Every step (adds queued and started).
   - A search box.
-- **Opportunities:** grouped as Testing now, New and Decided. Each one has a status (New, Testing, Worth it, Dropped) and notes. Open ones feed the weekly review.
+- **Opportunities:** grouped as Testing now, New and Decided. Each one has a status (New, Testing, Worth it, Dropped) and notes. Open ones feed the weekly review. **Make it an issue** turns one into an issue (once), linked both ways; the opportunity then leaves the weekly-review prompt.
 - **Settings:**
   - **General:** limits (pause threshold, daily runs, inbox cap), brief hour, late-post window, model for background jobs, projects folder, and single-key shortcuts on or off.
-  - **Schedules:** one autopilot per department: how often, an optional agent to run it (otherwise the usual job), **Run now**, and **Turn it back on** when it paused itself. An autopilot pauses after 5 failed runs in a row and appears in Needs you; 0 days turns it off.
+  - **Schedules:** one autopilot per department: how often, an optional agent to run it (otherwise the usual job), **Run now**, and **Turn it back on** when it paused itself. An autopilot pauses after 5 failed runs in a row and appears in Needs you; 0 days turns it off. An Engineering review can name a **project** instead of your busiest repo, but only when it runs on an agent.
   - **Accounts and permissions:** connect any app through Composio and choose which read-only actions the chat may use.
   - **Goals and memory:** edit goals.md and memory.md.
 
@@ -62,6 +66,7 @@ The left rail switches pages. Most pages have a list column, a main view, and so
 - **G then a letter:** go to a page.
   - **W:** Work
   - **T:** Team
+  - **P:** Projects
   - **C:** Chat
   - **I:** Inbox (Work, filtered to issues in review)
   - **S:** Settings

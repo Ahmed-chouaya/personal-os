@@ -83,6 +83,11 @@ CREATE TABLE IF NOT EXISTS autopilots(
   enabled INTEGER NOT NULL DEFAULT 1, next_at INTEGER NOT NULL,
   fail_streak INTEGER NOT NULL DEFAULT 0, last_run_id INTEGER, paused_reason TEXT,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS projects(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+  source TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'local', default_branch TEXT,
+  last_snapshot_at INTEGER, last_sha TEXT, refreshing INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS run_tokens(
   id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL, issue_id INTEGER NOT NULL,
   token_sha256 TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
@@ -126,7 +131,7 @@ pub enum Step {
 }
 
 /// (version, step, touches data). Versions are strictly increasing from 1.
-pub const MIGRATIONS: &[(i64, Step, bool)] = &[(1, Step::Fn(v1), true), (2, Step::Fn(v2), true)];
+pub const MIGRATIONS: &[(i64, Step, bool)] = &[(1, Step::Fn(v1), true), (2, Step::Fn(v2), true), (3, Step::Fn(v3), false)];
 
 pub fn target_version() -> i64 {
     MIGRATIONS.last().map(|m| m.0).unwrap_or(0)
@@ -183,6 +188,11 @@ fn v1(c: &Connection) -> rusqlite::Result<()> {
         ("comments", "author_run_id", "INTEGER"),
         ("jobs", "autopilot_id", "INTEGER"),
         ("events", "issue_id", "INTEGER"),
+        ("jobs", "project_id", "INTEGER"),
+        ("issues", "project_id", "INTEGER"),
+        ("issues", "opportunity_id", "INTEGER"),
+        ("opportunities", "issue_id", "INTEGER"),
+        ("autopilots", "project_id", "INTEGER"),
     ] {
         add_column(c, table, column, decl)?;
     }
@@ -238,6 +248,22 @@ fn next_brief_slot(now: i64, hour: i64) -> i64 {
     if today.timestamp() > now { today.timestamp() } else { today.timestamp() + 86400 }
 }
 
+/// v3: projects and the columns that link an issue, a run, an autopilot and an opportunity to one.
+/// Schema-only (the objects are also in v1's baseline), so it takes no backup.
+fn v3(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(SCHEMA)?;
+    for (table, column, decl) in [
+        ("jobs", "project_id", "INTEGER"),
+        ("issues", "project_id", "INTEGER"),
+        ("issues", "opportunity_id", "INTEGER"),
+        ("opportunities", "issue_id", "INTEGER"),
+        ("autopilots", "project_id", "INTEGER"),
+    ] {
+        add_column(c, table, column, decl)?;
+    }
+    Ok(())
+}
+
 /// Runs the steps above `from`. The caller holds the write transaction.
 fn apply(c: &Connection, from: i64) -> rusqlite::Result<()> {
     for (v, step, _) in MIGRATIONS {
@@ -268,6 +294,11 @@ fn secure(data: &Path) {
     }
 }
 
+/// The project a row names, when it still exists.
+pub fn project(c: &Connection, id: i64) -> rusqlite::Result<Option<crate::projects::Project>> {
+    crate::projects::get(c, id)
+}
+
 /// Reads `user_version` without writing, for the API and tests.
 pub fn schema_version(c: &Connection) -> (i64, i64) {
     (version(c), target_version())
@@ -290,7 +321,8 @@ pub fn open_owner(path: &Path) -> Result<Connection, String> {
         return Ok(c);
     }
     let fresh = !has_tables(&c);
-    if v == 0 && !fresh {
+    // Back up before the first step that actually rewrites data. An additive step (v3) needs none.
+    if !fresh && MIGRATIONS.iter().any(|(vv, _, data)| *vv > v && *data) {
         backup(path, v, target)?;
     }
     // One write transaction for the whole run; the version is re-read inside it so a process that
@@ -469,9 +501,11 @@ pub struct Job {
     pub failure_reason: Option<String>,
     /// v5 phase 2: the autopilot that caused this auto run, when one did.
     pub autopilot_id: Option<i64>,
+    /// v5 projects: the project this run works on, copied at enqueue.
+    pub project_id: Option<i64>,
 }
 
-pub const JOB_COLS: &str = "id,source,kind,topic,title,prompt,priority,state,created_at,started_at,finished_at,attempts,error,output,session_id,num_turns,cost_usd,score,score_reason,score_note,scored_at,thread_id,sent_prompt,dismissed_at,model,effort,attachments,issue_id,agent_id,profile,private_context,prev_status,failure_reason,autopilot_id";
+pub const JOB_COLS: &str = "id,source,kind,topic,title,prompt,priority,state,created_at,started_at,finished_at,attempts,error,output,session_id,num_turns,cost_usd,score,score_reason,score_note,scored_at,thread_id,sent_prompt,dismissed_at,model,effort,attachments,issue_id,agent_id,profile,private_context,prev_status,failure_reason,autopilot_id,project_id";
 
 pub fn row_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     Ok(Job {
@@ -509,6 +543,7 @@ pub fn row_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
         prev_status: r.get(31)?,
         failure_reason: r.get(32)?,
         autopilot_id: r.get(33)?,
+        project_id: r.get(34)?,
     })
 }
 
@@ -598,12 +633,17 @@ pub struct Issue {
     /// "none" | "queued" | "running": whether an agent run is queued or active for this issue.
     pub run_state: String,
     pub last_run_id: Option<i64>,
+    /// v5 projects: the project a run on this issue works on.
+    pub project_id: Option<i64>,
+    /// v5 projects: the opportunity this issue was promoted from, when it was.
+    pub opportunity_id: Option<i64>,
 }
 
 const ISSUE_SELECT: &str = "SELECT i.id, i.title, i.description, i.status, i.priority, i.assignee_agent, i.private, i.thread_id,
   i.created_at, i.updated_at,
   (SELECT state FROM jobs WHERE issue_id=i.id AND kind='agent_run' AND state IN ('queued','running') ORDER BY id DESC LIMIT 1),
-  (SELECT id FROM jobs WHERE issue_id=i.id AND kind='agent_run' ORDER BY id DESC LIMIT 1)";
+  (SELECT id FROM jobs WHERE issue_id=i.id AND kind='agent_run' ORDER BY id DESC LIMIT 1),
+  i.project_id, i.opportunity_id";
 
 pub fn row_issue(r: &rusqlite::Row) -> rusqlite::Result<Issue> {
     let id: i64 = r.get(0)?;
@@ -622,6 +662,8 @@ pub fn row_issue(r: &rusqlite::Row) -> rusqlite::Result<Issue> {
         updated_at: r.get(9)?,
         run_state: run_state.unwrap_or_else(|| "none".into()),
         last_run_id: r.get(11)?,
+        project_id: r.get(12)?,
+        opportunity_id: r.get(13)?,
     })
 }
 
@@ -741,8 +783,8 @@ fn transcript_result(data: &Path, job: i64) -> Option<(String, bool)> {
 pub fn mem() -> Connection {
     let c = Connection::open_in_memory().unwrap();
     let _ = c.execute_batch("PRAGMA user_version = 0;");
-    let _ = v1(&c);
-    let _ = v2(&c);
+    // The real steps, so tests see the same schema and version as a fresh install.
+    let _ = apply(&c, 0);
     let _ = c.execute_batch(&format!("PRAGMA user_version = {};", target_version()));
     c
 }
@@ -764,6 +806,35 @@ mod tests {
         assert_eq!(get_job(&c, b).unwrap().unwrap().state, "failed");
         assert_eq!(get_job(&c, s).unwrap().unwrap().state, "failed", "studio jobs never requeue");
     }
+    #[test]
+    fn v3_is_in_the_baseline_and_upgrades_a_v2_file_without_a_backup() {
+        let dir = std::env::temp_dir().join(format!("posd-v3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("posd.db");
+        {
+            // A v2 file: the schema as it was before projects, built from today's SCHEMA and
+            // stripped back down.
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.execute_batch("DROP TABLE projects; PRAGMA user_version = 2;").unwrap();
+        }
+        let c = open_owner(&p).unwrap();
+        assert_eq!(schema_version(&c), (target_version(), target_version()));
+        for (t, col) in [("jobs", "project_id"), ("issues", "project_id"), ("issues", "opportunity_id"), ("opportunities", "issue_id"), ("autopilots", "project_id")] {
+            let has: bool = c
+                .prepare(&format!("PRAGMA table_info({t})"))
+                .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(1)).and_then(|x| x.collect::<Result<Vec<_>, _>>()))
+                .map(|cols| cols.iter().any(|c| c == col))
+                .unwrap_or(false);
+            assert!(has, "{t}.{col} exists after v3");
+        }
+        let projects: i64 = c.query_row("SELECT count(*) FROM projects", [], |r| r.get(0)).unwrap();
+        assert_eq!(projects, 0);
+        assert!(!dir.join("backups").exists(), "an additive step needs no backup");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn versions_are_ordered_and_target_is_derived() {
         let mut last = 0;

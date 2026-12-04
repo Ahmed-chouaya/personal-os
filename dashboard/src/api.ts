@@ -91,6 +91,8 @@ export interface Opportunity {
   status: 'new' | 'validating' | 'validated' | 'dropped'
   notes: string
   updated_at: number
+  /** Set once it was promoted to an issue. */
+  issue_id?: number | null
 }
 
 export interface Proposal {
@@ -119,6 +121,8 @@ export interface Autopilot {
   id: number
   kind: string
   agent_id: number | null
+  /** v5 projects: the project an eng_review autopilot reviews. */
+  project_id: number | null
   every_days: number
   hour: number
   enabled: number
@@ -144,6 +148,23 @@ export interface Issue {
   updated_at: number
   run_state: 'none' | 'queued' | 'running'
   last_run_id: number | null
+  /** v5 projects: the project a run on this issue works on. */
+  project_id: number | null
+  /** v5 projects: the opportunity this issue was promoted from. */
+  opportunity_id: number | null
+}
+
+/** A repo the daemon mirrors and hands to a run as a sanitized checkout. */
+export interface Project {
+  id: number
+  slug: string
+  name: string
+  source: string
+  kind: 'local' | 'github'
+  default_branch: string | null
+  last_snapshot_at: number | null
+  last_sha: string | null
+  open_issues: number
 }
 
 export interface Agent {

@@ -5,7 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { toast } from 'sonner'
 import { Textarea } from '@/components/ui/textarea'
-import { api, type Agent, type Autopilot, type Tool } from '../api'
+import { api, type Agent, type Autopilot, type Project, type Tool } from '../api'
 import type { PageProps } from '../App'
 import type { Catalog } from '../model-picker'
 import { appName, Column, Header, ListItem } from '../shell'
@@ -102,13 +102,14 @@ const CADENCE: [string, string, string][] = [
 function Schedules({ tick, topics }: { tick: number; topics: { name: string; paused: boolean }[] }) {
   const aps = useFetch<Autopilot[]>('/autopilots', tick)
   const agents = useFetch<Agent[]>('/agents', tick)
-  const [draft, setDraft] = useState<Record<number, { every: string; agent: string }>>({})
+  const projects = useFetch<Project[]>('/projects', tick)
+  const [draft, setDraft] = useState<Record<number, { every: string; agent: string; project: string }>>({})
   const [msg, setMsg] = useState('')
-  const state = (a: Autopilot) => draft[a.id] ?? { every: String(a.every_days), agent: a.agent_id ? String(a.agent_id) : 'job' }
-  const change = (id: number, patch: Partial<{ every: string; agent: string }>) => setDraft(d => ({ ...d, [id]: { ...state(aps.data!.find(x => x.id === id)!), ...patch } }))
+  const state = (a: Autopilot) => draft[a.id] ?? { every: String(a.every_days), agent: a.agent_id ? String(a.agent_id) : 'job', project: a.project_id ? String(a.project_id) : 'none' }
+  const change = (id: number, patch: Partial<{ every: string; agent: string; project: string }>) => setDraft(d => ({ ...d, [id]: { ...state(aps.data!.find(x => x.id === id)!), ...patch } }))
   const save = (a: Autopilot) => {
     const v = state(a)
-    return api(`/autopilots/${a.id}`, 'PUT', { every_days: Number(v.every) || 0, agent_id: v.agent === 'job' ? null : Number(v.agent) })
+    return api(`/autopilots/${a.id}`, 'PUT', { every_days: Number(v.every) || 0, agent_id: v.agent === 'job' ? null : Number(v.agent), project_id: v.project === 'none' ? null : Number(v.project) })
   }
   const label = (k: string) => CADENCE.find(([kind]) => kind === k)?.[1] ?? k
   return (
@@ -124,6 +125,10 @@ function Schedules({ tick, topics }: { tick: number; topics: { name: string; pau
                 <option value="job">The usual job</option>
                 {(agents.data ?? []).map(ag => <option key={ag.id} value={String(ag.id)}>{ag.name}</option>)}
               </select>
+              {a.kind === 'eng_review' && <select className="h-9 w-44 rounded-md border bg-background px-2 text-sm text-foreground" aria-label={`${label(a.kind)}, project`} value={v.project} onChange={e => change(a.id, { project: e.target.value })} title="Review a project's mirror instead of your busiest repo (needs an agent)">
+                <option value="none">Busiest repo</option>
+                {(projects.data ?? []).map(p => <option key={p.id} value={String(p.id)}>{p.name}</option>)}
+              </select>}
               <Act variant="ghost" onRun={() => save(a).then(() => { setMsg('Saved.'); return api<{ job_id: number }>(`/run/${a.kind}`, 'POST') }).then(r => toast(`${label(a.kind)} queued`, { description: 'It starts as soon as nothing else is running.', action: { label: 'Open job', onClick: () => { location.hash = `/jobs/${r.job_id}` } } }))} title="Save, then queue it now">Run now</Act>
               {a.enabled === 0 && <Act onRun={() => api(`/autopilots/${a.id}/resume`, 'POST').then(() => { setMsg('Turned back on.'); aps.reload?.() })}>Turn it back on</Act>}
             </Row>

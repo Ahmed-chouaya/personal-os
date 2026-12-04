@@ -201,6 +201,15 @@ pub fn prepare(data: &Path, c: &Connection, job: &db::Job, brief: &str, skills: 
     std::fs::write(ws.join("BRIEF.md"), brief).map_err(|e| e.to_string())?;
     std::fs::write(ws.join("voice.sh"), voice_sh(&kokoro)).map_err(|e| e.to_string())?;
     std::fs::set_permissions(ws.join("voice.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| e.to_string())?;
+    // v5 projects: a disposable, sanitized checkout the run works in.
+    if let Some(id) = job.project_id {
+        if let Some(p) = db::project(c, id).map_err(|e| e.to_string())? {
+            let sha = crate::projects::snapshot(data, &p, &ws.join("repo"))?;
+            // The pos CLI follows the run into its checkout (the cwd is `repo/`).
+            let _ = crate::pos::write_client(&ws.join("repo"));
+            let _ = c.execute("UPDATE projects SET last_snapshot_at=?1, last_sha=?2 WHERE id=?3", rusqlite::params![db::now(), sha, p.id]);
+        }
+    }
     let jdir = data.join("jobs").join(job.id.to_string());
     let atts: Vec<uploads::Attachment> = job.attachments.as_deref().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
     for (n, a) in atts.iter().enumerate() {

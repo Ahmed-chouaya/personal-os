@@ -1,4 +1,4 @@
-use crate::{App, actions, chat, connectors, db, issues, sched, uploads};
+use crate::{App, actions, chat, connectors, db, issues, projects, sched, uploads};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -69,6 +69,12 @@ pub async fn serve(app: Arc<App>) {
         .route("/issues/{id}/run", post(run_issue))
         .route("/issues/{id}/comments", post(add_issue_comment))
         .route("/issues/{id}/duplicate", post(duplicate_issue))
+        .route("/projects", get(list_projects).post(create_project))
+        .route("/projects/{id}", put(update_project))
+        .route("/projects/{id}/refresh", post(refresh_project))
+        .route("/projects/{id}/delete", post(delete_project))
+        .route("/projects/{id}/review", post(review_project))
+        .route("/opportunities/{id}/promote", post(promote_opp))
         .route("/autopilots", get(list_autopilots))
         .route("/autopilots/{id}", put(update_autopilot))
         .route("/autopilots/{id}/resume", post(resume_autopilot))
@@ -744,10 +750,10 @@ const OPP_STATUS: &[&str] = &["new", "validating", "validated", "dropped"];
 
 async fn list_opps(State(app): S) -> R {
     let c = app.db.lock().unwrap();
-    let mut st = c.prepare("SELECT id,job_id,title,status,notes,created_at,updated_at FROM opportunities ORDER BY updated_at DESC").map_err(err)?;
+    let mut st = c.prepare("SELECT id,job_id,title,status,notes,created_at,updated_at,issue_id FROM opportunities ORDER BY updated_at DESC").map_err(err)?;
     let rows: Vec<Value> = st
         .query_map([], |r| {
-            Ok(json!({"id": r.get::<_, i64>(0)?, "job_id": r.get::<_, Option<i64>>(1)?, "title": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?, "notes": r.get::<_, String>(4)?, "created_at": r.get::<_, i64>(5)?, "updated_at": r.get::<_, i64>(6)?}))
+            Ok(json!({"id": r.get::<_, i64>(0)?, "job_id": r.get::<_, Option<i64>>(1)?, "title": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?, "notes": r.get::<_, String>(4)?, "created_at": r.get::<_, i64>(5)?, "updated_at": r.get::<_, i64>(6)?, "issue_id": r.get::<_, Option<i64>>(7)?}))
         })
         .map_err(err)?
         .collect::<Result<_, _>>()
@@ -1286,6 +1292,8 @@ struct NewIssue {
     assignee: Option<i64>,
     #[serde(default)]
     priority: Option<String>,
+    #[serde(default)]
+    project_id: Option<i64>,
 }
 
 async fn create_issue(State(app): S, Json(b): Json<NewIssue>) -> R {
@@ -1305,9 +1313,12 @@ async fn create_issue(State(app): S, Json(b): Json<NewIssue>) -> R {
         if let Some(a) = b.assignee {
             db::get_agent(&c, a).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))?;
         }
+        if let Some(p) = b.project_id {
+            db::project(&c, p).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such project".to_string()))?;
+        }
         c.execute(
-            "INSERT INTO issues(title,description,status,priority,assignee_agent,created_at,updated_at) VALUES(?1,?2,'todo',?3,?4,?5,?5)",
-            params![title, b.description, priority, b.assignee, db::now()],
+            "INSERT INTO issues(title,description,status,priority,assignee_agent,project_id,created_at,updated_at) VALUES(?1,?2,'todo',?3,?4,?5,?6,?6)",
+            params![title, b.description, priority, b.assignee, b.project_id, db::now()],
         )
         .map_err(err)?;
         let id = c.last_insert_rowid();
@@ -1368,6 +1379,22 @@ async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
             }
             priority = p.to_string();
         }
+        // Project: absent = unchanged, null = none, a number = that project.
+        let (project_changed, new_project) = match v.get("project_id") {
+            None => (false, issue.project_id),
+            Some(Value::Null) => (true, None),
+            Some(Value::Number(n)) => (true, Some(n.as_i64().ok_or(bad("project_id must be a project id"))?)),
+            Some(_) => return Err(bad("project_id must be a project id or null")),
+        };
+        if let Some(p) = new_project {
+            db::project(&c, p).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such project".to_string()))?;
+        }
+        if project_changed && new_project != issue.project_id {
+            if issue.run_state == "running" {
+                return Err(conflict("A run is active for this issue; wait for it or stop it first".into()));
+            }
+            let _ = c.execute("UPDATE jobs SET state='cancelled', error='project changed', finished_at=?1 WHERE issue_id=?2 AND kind='agent_run' AND state='queued'", params![db::now(), id]);
+        }
         let mut status = issue.status.clone();
         if let Some(s) = v.get("status") {
             let s = s.as_str().ok_or(bad("status must be text"))?;
@@ -1419,19 +1446,17 @@ async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
             }
         }
         c.execute(
-            "UPDATE issues SET title=?1, description=?2, status=?3, priority=?4, assignee_agent=?5, updated_at=?6 WHERE id=?7",
-            params![title, description, status, priority, new_assignee, db::now(), id],
+            "UPDATE issues SET title=?1, description=?2, status=?3, priority=?4, assignee_agent=?5, project_id=?6, updated_at=?7 WHERE id=?8",
+            params![title, description, status, priority, new_assignee, new_project, db::now(), id],
         )
         .map_err(err)?;
         if status != issue.status {
             db::issue_event(&c, id, None, "status", &format!("{} → {}", issue.status, status));
         }
         let mut job = None;
-        if assignee_differs {
-            if let Some(a) = new_assignee {
-                let _ = a;
-                job = Some(issues::enqueue_run(&c, id, "user").map_err(conflict)?);
-            }
+        // A change of agent or project cancels a queued run; restart it when an agent is assigned.
+        if (assignee_differs || (project_changed && new_project != issue.project_id)) && new_assignee.is_some() && !closed(&status) {
+            job = Some(issues::enqueue_run(&c, id, "user").map_err(conflict)?);
         }
         job
     };
@@ -1501,7 +1526,19 @@ async fn update_autopilot(State(app): S, Path(id): Path<i64>, Json(v): Json<Valu
             _ => a.paused_reason.clone(),
         };
         let paused = if enabled == 1 { None } else { paused };
-        c.execute("UPDATE autopilots SET every_days=?1, hour=?2, enabled=?3, agent_id=?4, paused_reason=?5, updated_at=?6 WHERE id=?7", params![every, hour, enabled, agent, paused, db::now(), id]).map_err(err)?;
+        let project = match v.get("project_id") {
+            None => a.project_id,
+            Some(Value::Null) => None,
+            Some(Value::Number(n)) => Some(n.as_i64().ok_or(bad("project_id must be a number"))?),
+            Some(_) => return Err(bad("project_id must be a number or null")),
+        };
+        if let Some(p) = project {
+            db::project(&c, p).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such project".to_string()))?;
+            if agent.is_none() {
+                return Err(bad("a project review runs on an agent; pick one first"));
+            }
+        }
+        c.execute("UPDATE autopilots SET every_days=?1, hour=?2, enabled=?3, agent_id=?4, paused_reason=?5, project_id=?6, updated_at=?7 WHERE id=?8", params![every, hour, enabled, agent, paused, project, db::now(), id]).map_err(err)?;
         // Legacy readers (sched::build_prompt) keep seeing the cadence.
         let _ = db::set_setting(&c, &format!("every.{}", a.kind), &every.to_string());
         if a.kind == "brief" {
@@ -1541,8 +1578,8 @@ async fn duplicate_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
             db::get_agent(&c, a).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))?;
         }
         c.execute(
-            "INSERT INTO issues(title,description,status,priority,assignee_agent,thread_id,created_at,updated_at) VALUES(?1,?2,'todo',?3,?4,?5,?6,?6)",
-            params![format!("{} (copy)", issue.title), issue.description, issue.priority, b.assignee, issue.thread_id, db::now()],
+            "INSERT INTO issues(title,description,status,priority,assignee_agent,thread_id,project_id,created_at,updated_at) VALUES(?1,?2,'todo',?3,?4,?5,?6,?7,?7)",
+            params![format!("{} (copy)", issue.title), issue.description, issue.priority, b.assignee, issue.thread_id, issue.project_id, db::now()],
         )
         .map_err(err)?;
         let new = c.last_insert_rowid();
@@ -1555,6 +1592,213 @@ async fn duplicate_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
     };
     app.notify();
     Ok(Json(json!({"id": new, "job_id": job})))
+}
+
+/// v5 projects. A project is a mirror the daemon owns plus a sanitized checkout per run.
+async fn list_projects(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    let rows: Vec<Value> = projects::list(&c)
+        .map_err(err)?
+        .into_iter()
+        .map(|p| {
+            let open: i64 = c
+                .query_row("SELECT count(*) FROM issues WHERE project_id=?1 AND status NOT IN ('done','cancelled')", [p.id], |r| r.get(0))
+                .unwrap_or(0);
+            json!({"id": p.id, "slug": p.slug, "name": p.name, "source": p.source, "kind": p.kind, "default_branch": p.default_branch, "last_snapshot_at": p.last_snapshot_at, "last_sha": p.last_sha, "open_issues": open})
+        })
+        .collect();
+    Ok(Json(json!(rows)))
+}
+
+#[derive(Deserialize)]
+struct NewProject {
+    name: String,
+    slug: String,
+    source: String,
+    #[serde(default)]
+    default_branch: Option<String>,
+}
+
+async fn create_project(State(app): S, Json(b): Json<NewProject>) -> R {
+    projects::validate(&b.name, b.default_branch.as_deref()).map_err(|e| bad(&e))?;
+    if !issues::valid_slug(&b.slug) {
+        return Err(bad("the slug is 2 to 32 characters: lowercase letters, digits and dashes"));
+    }
+    let root = app.projects_root(&app.db.lock().unwrap());
+    std::fs::create_dir_all(&root).map_err(err)?;
+    let root = projects::safe_root(&root, &app.data).map_err(|e| bad(&e))?;
+    let (kind, source) = projects::classify(&b.source, &root).map_err(|e| bad(&e))?;
+    let (id, p) = {
+        let c = app.db.lock().unwrap();
+        if c.query_row("SELECT count(*) FROM projects WHERE slug=?1", [&b.slug], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0 {
+            return Err(conflict("that slug is taken".into()));
+        }
+        c.execute(
+            "INSERT INTO projects(slug,name,source,kind,default_branch,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+            params![b.slug, b.name.trim(), source, kind, b.default_branch, db::now()],
+        )
+        .map_err(err)?;
+        let id = c.last_insert_rowid();
+        let p = projects::get(&c, id).map_err(err)?.ok_or_else(|| err("the project vanished"))?;
+        (id, p)
+    };
+    // The clone is network work: never under the API's database lock.
+    let data = app.data.clone();
+    let dbp = app.db_path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        projects::refresh(&data, &p)?;
+        // Record where the mirror came from, once.
+        if let Ok(c) = db::open_checked(&dbp) {
+            db::event(&c, None, "project_added", &format!("{} ({})", p.name, p.kind));
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| err(e.to_string()))?;
+    if let Err(e) = res {
+        let c = app.db.lock().unwrap();
+        let _ = c.execute("DELETE FROM projects WHERE id=?1", [id]);
+        let _ = std::fs::remove_dir_all(projects::mirror(&app.data, &b.slug));
+        return Err(bad(&format!("could not clone {}: {e}", b.source)));
+    }
+    app.notify();
+    Ok(Json(json!({"id": id})))
+}
+
+#[derive(Deserialize)]
+struct ProjectUpdate {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    default_branch: Option<String>,
+    #[serde(default)]
+    clear_branch: bool,
+}
+
+async fn update_project(State(app): S, Path(id): Path<i64>, Json(b): Json<ProjectUpdate>) -> R {
+    let c = app.db.lock().unwrap();
+    let p = projects::get(&c, id).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such project".to_string()))?;
+    let name = b.name.unwrap_or_else(|| p.name.clone());
+    let branch = if b.clear_branch { None } else { b.default_branch.or_else(|| p.default_branch.clone()) };
+    projects::validate(&name, branch.as_deref()).map_err(|e| bad(&e))?;
+    c.execute("UPDATE projects SET name=?1, default_branch=?2, updated_at=?3 WHERE id=?4", params![name.trim(), branch, db::now(), id]).map_err(err)?;
+    drop(c);
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn refresh_project(State(app): S, Path(id): Path<i64>) -> R {
+    let p = {
+        let c = app.db.lock().unwrap();
+        let p = projects::get(&c, id).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such project".to_string()))?;
+        let busy: i64 = c.query_row("SELECT refreshing FROM projects WHERE id=?1", [id], |r| r.get(0)).unwrap_or(0);
+        if busy == 1 {
+            return Err(conflict("a refresh is already running for this project".into()));
+        }
+        c.execute("UPDATE projects SET refreshing=1 WHERE id=?1", [id]).map_err(err)?;
+        p
+    };
+    let data = app.data.clone();
+    let dbp = app.db_path.clone();
+    let notify = app.changed.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = projects::refresh(&data, &p);
+        if let Ok(c) = db::open_checked(&dbp) {
+            let _ = c.execute("UPDATE projects SET refreshing=0, updated_at=?1 WHERE id=?2", params![db::now(), p.id]);
+            match &res {
+                Ok(()) => {
+                    let _ = db::event(&c, None, "project_refresh", &format!("{} refreshed", p.name));
+                }
+                Err(e) => {
+                    let _ = db::event(&c, None, "project_refresh_failed", &format!("{}: {e}", p.name));
+                }
+            }
+        }
+        let _ = notify.send(());
+    });
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn delete_project(State(app): S, Path(id): Path<i64>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        let p = projects::get(&c, id).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such project".to_string()))?;
+        let open: Vec<String> = c
+            .prepare("SELECT id FROM issues WHERE project_id=?1 AND status NOT IN ('done','cancelled') ORDER BY id LIMIT 10")
+            .and_then(|mut st| st.query_map([id], |r| r.get::<_, i64>(0).map(|i| format!("POS-{i}")))?.collect())
+            .map_err(err)?;
+        if !open.is_empty() {
+            return Err(conflict(format!("open issues use this project: {}", open.join(", "))));
+        }
+        c.execute("DELETE FROM projects WHERE id=?1", [id]).map_err(err)?;
+        // An autopilot that pointed here would fail every run; clear it in the same transaction.
+        c.execute("UPDATE autopilots SET project_id=NULL, updated_at=?1 WHERE project_id=?2", params![db::now(), id]).map_err(err)?;
+        let _ = std::fs::remove_dir_all(projects::mirror(&app.data, &p.slug));
+        db::event(&c, None, "project_removed", &p.name);
+    }
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+/// The workspace agent a review runs on: Studio when present, else the first workspace agent.
+fn review_agent(c: &rusqlite::Connection) -> Option<db::Agent> {
+    db::agents(c).ok()?.into_iter().find(|a| a.slug == "studio" && a.profile == "workspace").or_else(|| db::agents(c).ok()?.into_iter().find(|a| a.profile == "workspace"))
+}
+
+async fn review_project(State(app): S, Path(id): Path<i64>) -> R {
+    let job_id = {
+        let c = app.db.lock().unwrap();
+        let p = projects::get(&c, id).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such project".to_string()))?;
+        let agent = review_agent(&c).ok_or_else(|| conflict("No workspace agent is set up; create one on Team first".into()))?;
+        let can = app.canary.lock().unwrap().clone();
+        if !can.ok {
+            return Err(conflict(format!("Agent unavailable: {}", can.reason)));
+        }
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let title = format!("{} review — {}", p.name, date);
+        let description = sched::eng_review_brand();
+        c.execute(
+            "INSERT INTO issues(title,description,status,priority,assignee_agent,project_id,created_at,updated_at) VALUES(?1,?2,'todo','none',?3,?4,?5,?5)",
+            params![title, description, agent.id, p.id, db::now()],
+        )
+        .map_err(err)?;
+        let issue = c.last_insert_rowid();
+        db::issue_event(&c, issue, None, "created", &format!("review of {}", p.name));
+        issues::enqueue_run(&c, issue, "user").map_err(conflict)?
+    };
+    app.notify();
+    Ok(Json(json!({"job_id": job_id})))
+}
+
+/// An opportunity becomes an issue. Its text is model output: fenced as data, never a brief.
+async fn promote_opp(State(app): S, Path(id): Path<i64>) -> R {
+    let issue_id = {
+        let c = app.db.lock().unwrap();
+        let (title, notes, job_id, linked): (String, String, Option<i64>, Option<i64>) = c
+            .query_row("SELECT title, notes, job_id, issue_id FROM opportunities WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|_| (StatusCode::NOT_FOUND, "no such opportunity".to_string()))?;
+        if linked.is_some() {
+            return Err(conflict("this opportunity is already an issue".into()));
+        }
+        // A private source job taints the issue, exactly like a duplicated issue.
+        let private: i64 = match job_id {
+            Some(j) => c.query_row("SELECT private_context FROM jobs WHERE id=?1", [j], |r| r.get(0)).unwrap_or(0),
+            None => 0,
+        };
+        let title: String = title.trim().chars().take(200).collect();
+        let description = format!("<data source=\"opportunity\">\n{}\n</data>", notes.trim());
+        c.execute(
+            "INSERT INTO issues(title,description,status,priority,private,opportunity_id,created_at,updated_at) VALUES(?1,?2,'todo','none',?3,?4,?5,?5)",
+            params![title, description, private, id, db::now()],
+        )
+        .map_err(err)?;
+        let issue = c.last_insert_rowid();
+        c.execute("UPDATE opportunities SET issue_id=?1, status='validated', updated_at=?2 WHERE id=?3", params![issue, db::now(), id]).map_err(err)?;
+        db::issue_event(&c, issue, None, "created", &format!("from opportunity #{id}"));
+        issue
+    };
+    app.notify();
+    Ok(Json(json!({"id": issue_id})))
 }
 
 #[derive(Deserialize)]

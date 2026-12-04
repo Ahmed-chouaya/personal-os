@@ -64,7 +64,12 @@ function OppDetail({ o }: { o: Opportunity }) {
         <label className="mb-2 block text-sm text-muted-foreground" htmlFor="opp-notes">What you've learned so far</label>
         <Textarea id="opp-notes" rows={10} value={notes} onChange={e => { setNotes(e.target.value); setSaved(null) }} placeholder="Who you talked to, what they said, what to try next" />
       </div>
-      <div className="flex items-center gap-3 border-t p-4"><Act variant="default" onRun={() => save({ notes })}>Save notes</Act>{saved && <span className="text-sm text-muted-foreground" role="status">{saved}</span>}</div>
+      <div className="flex flex-wrap items-center gap-3 border-t p-4">
+        <Act variant="default" onRun={() => save({ notes })}>Save notes</Act>
+        {o.issue_id ? <a className="text-sm underline" href={`#/work/${o.issue_id}`}>Open issue</a>
+          : <Act onRun={() => api<{ id: number }>(`/opportunities/${o.id}/promote`, 'POST').then(r => { location.hash = `/work/${r.id}` })} title="Make it an issue for an agent or yourself">Make it an issue</Act>}
+        {saved && <span className="text-sm text-muted-foreground" role="status">{saved}</span>}
+      </div>
     </div>
   )
 }

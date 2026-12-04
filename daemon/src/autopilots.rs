@@ -15,6 +15,8 @@ pub struct Autopilot {
     pub fail_streak: i64,
     pub last_run_id: Option<i64>,
     pub paused_reason: Option<String>,
+    /// v5 projects: the project an eng_review autopilot reviews (agent runs only).
+    pub project_id: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -25,7 +27,7 @@ pub const MAX_CALLS: i64 = 60;
 pub const MAX_BYTES: i64 = 40 << 20;
 pub const MAX_CHARS: i64 = 20_000;
 
-const COLS: &str = "id,kind,agent_id,every_days,hour,enabled,next_at,fail_streak,last_run_id,paused_reason,created_at,updated_at";
+const COLS: &str = "id,kind,agent_id,every_days,hour,enabled,next_at,fail_streak,last_run_id,paused_reason,project_id,created_at,updated_at";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Autopilot> {
     Ok(Autopilot {
@@ -39,8 +41,9 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Autopilot> {
         fail_streak: r.get(7)?,
         last_run_id: r.get(8)?,
         paused_reason: r.get(9)?,
-        created_at: r.get(10)?,
-        updated_at: r.get(11)?,
+        project_id: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
     })
 }
 

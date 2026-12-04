@@ -9,6 +9,7 @@ import { Dot, Kbd, useFetch } from './ui'
 export const PAGES = [
   { id: 'work', label: 'Work', icon: ListTodo, key: 'w' },
   { id: 'team', label: 'Team', icon: Users, key: 't' },
+  { id: 'projects', label: 'Projects', icon: GitBranch, key: 'p' },
   { id: 'chat', label: 'Chat', icon: MessageSquare, key: 'c' },
 ] as const
 

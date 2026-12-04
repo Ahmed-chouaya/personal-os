@@ -1,6 +1,7 @@
 # v5 phase 2 follow-up: Projects (draft 2, integration-resolved)
 
-* **Status:** Draft 3: integration and security reviews resolved. Needs the author's go.
+* **Status:** Built 2026-12-04. Integration and security reviews resolved. `cargo test` 83, `npm
+  run e2e` 25.
 * **One decision first:** a project review **is an `agent_run`** on a `workspace` agent whose issue
   carries the project. The old agentless `eng_review` path keeps running exactly as today and is
   never given a project (it reads the live `.git`, which this feature must not do).
