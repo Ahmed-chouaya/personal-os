@@ -80,6 +80,14 @@ pub fn safe_root(root: &Path, data: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
+/// `~/x` means the home folder (Rust does not expand it on its own).
+fn expand(s: &str, home: &Path) -> String {
+    match s.strip_prefix("~/") {
+        Some(rest) => home.join(rest).to_string_lossy().to_string(),
+        None => s.to_string(),
+    }
+}
+
 /// A source: an https `github.com/owner/repo` URL, or a canonical folder inside `projects_root`.
 pub fn classify(source: &str, root: &Path) -> Result<(&'static str, String), String> {
     let s = source.trim();
@@ -100,12 +108,18 @@ pub fn classify(source: &str, root: &Path) -> Result<(&'static str, String), Str
     if s.contains("://") || s.starts_with("git@") {
         return Err("only an https GitHub URL or a local folder is supported".into());
     }
-    let p = std::fs::canonicalize(s).map_err(|_| format!("no such folder: {s}"))?;
+    let expanded = expand(s, &PathBuf::from(std::env::var("HOME").unwrap_or_default()));
+    let p = std::fs::canonicalize(&expanded).map_err(|_| format!("no such folder: {expanded}"))?;
     if !p.is_dir() {
         return Err(format!("not a folder: {s}"));
     }
     if !p.starts_with(root) {
         return Err(format!("a local project must be inside {}", root.display()));
+    }
+    // A plain folder is a common mistake; say so before cloning anything.
+    let is_repo = Command::new(&git()).args(["-C", &p.to_string_lossy(), "rev-parse", "--git-dir"]).output().map(|o| o.status.success()).unwrap_or(false);
+    if !is_repo {
+        return Err(format!("that folder is not a git repository: {}", p.display()));
     }
     Ok(("local", p.to_string_lossy().to_string()))
 }
@@ -312,6 +326,9 @@ mod tests {
         for bad in ["http://github.com/acme/repo", "https://github.com.evil/x/y", "https://user:tok@github.com/a/b", "https://github.com:8443/a/b", "https://github.com/a", "file:///etc", "git@github.com:a/b.git"] {
             assert!(classify(bad, &root).is_err(), "{bad} must be refused");
         }
+        let plain = root.join("repo");
+        assert!(classify(plain.to_str().unwrap(), &root).is_err(), "a plain folder is refused");
+        assert!(sh(&plain, "git", &["init", "-q"]));
         let local = root.join("repo");
         assert_eq!(classify(local.to_str().unwrap(), &root).unwrap().0, "local");
         let outside = std::env::temp_dir().join(format!("posd-outside-{}", std::process::id()));
@@ -378,6 +395,12 @@ mod tests {
         }
         assert!(e.contains("too large"), "{e}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tilde_source_is_the_home_folder() {
+        assert_eq!(expand("~/Projects/x", Path::new("/home/a")), "/home/a/Projects/x");
+        assert_eq!(expand("/abs/~/x", Path::new("/home/a")), "/abs/~/x");
     }
 
     #[test]

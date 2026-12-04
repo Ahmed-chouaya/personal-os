@@ -99,7 +99,11 @@ const ERRORS: [RegExp, string][] = [
   [/interrupted/, 'The daemon restarted while this was running. Run it again.'],
   [/timed? ?out/i, 'It took too long and was stopped. Run it again, or narrow the question.'],
 ]
-export const friendlyError = (e: string | null | undefined) => (e ? ERRORS.find(([r]) => r.test(e))?.[1] ?? e : '')
+/** A short, plain message for any thrown value. Never returns an object (React cannot render one). */
+export const friendlyError = (e: unknown) => {
+  const s = e instanceof Error ? e.message : e == null ? '' : String(e)
+  return s ? (ERRORS.find(([r]) => r.test(s))?.[1] ?? s) : ''
+}
 
 /** The state dot used everywhere: colour carries meaning only. */
 export function Dot({ tone }: { tone: 'needs' | 'ok' | 'bad' | 'run' | 'faint' }) {

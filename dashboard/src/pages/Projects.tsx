@@ -52,10 +52,10 @@ function NewProject({ onDone }: { onDone: (id: number) => void }) {
         .catch(e => setErr(friendlyError(e)))
         .finally(() => setBusy(false))
     }}>
-      <label className="block text-sm font-medium">Name<Input className="mt-1" value={name} onChange={e => { setName(e.target.value); if (!slug) setSlug(e.target.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32)) }} placeholder="Sponsypal" required /></label>
-      <label className="block text-sm font-medium">Slug<Input className="mt-1" value={slug} onChange={e => setSlug(e.target.value)} placeholder="sponsypal" pattern="[a-z0-9-]{2,32}" required /><span className="text-xs text-muted-foreground">Lowercase letters, digits and dashes; 2 to 32.</span></label>
-      <label className="block text-sm font-medium">Source<Input className="mt-1" value={source} onChange={e => setSource(e.target.value)} placeholder="~/Projects/sponsypal or https://github.com/owner/repo" required /><span className="text-xs text-muted-foreground">A folder inside your projects folder, or a GitHub URL.</span></label>
-      <label className="block text-sm font-medium">Branch <span className="font-normal text-muted-foreground">(optional)</span><Input className="mt-1" value={branch} onChange={e => setBranch(e.target.value)} placeholder="main" /></label>
+      <div className="text-sm font-medium"><label htmlFor="np-name">Name</label><Input id="np-name" className="mt-1" value={name} onChange={e => { setName(e.target.value); if (!slug) setSlug(e.target.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32)) }} placeholder="Sponsypal" required /></div>
+      <div className="text-sm font-medium"><label htmlFor="np-slug">Slug</label><Input id="np-slug" className="mt-1" value={slug} onChange={e => setSlug(e.target.value)} placeholder="sponsypal" required /><span className="text-xs font-normal text-muted-foreground">Lowercase letters, digits and dashes; 2 to 32.</span></div>
+      <div className="text-sm font-medium"><label htmlFor="np-source">Source</label><Input id="np-source" className="mt-1" value={source} onChange={e => setSource(e.target.value)} placeholder="~/Projects/sponsypal or https://github.com/owner/repo" required /><span className="text-xs font-normal text-muted-foreground">A folder inside your projects folder, or a GitHub URL.</span></div>
+      <div className="text-sm font-medium"><label htmlFor="np-branch">Branch <span className="font-normal text-muted-foreground">(optional)</span></label><Input id="np-branch" className="mt-1" value={branch} onChange={e => setBranch(e.target.value)} placeholder="main" /></div>
       {err && <p className="text-sm text-destructive" role="alert">{err}</p>}
       <Button type="submit" disabled={busy}>{busy ? 'Adding…' : 'Add project'}</Button>
     </form>

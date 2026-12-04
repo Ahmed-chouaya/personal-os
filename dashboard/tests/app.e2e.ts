@@ -309,6 +309,15 @@ describe('Personal OS dashboard', { serial: true }, () => {
     expect(p.kind).toBe('local')
     const dup = await fetch(`${app.baseUrl}/api/projects`, { method: 'POST', headers: { 'X-POS': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Hello', slug: 'hello', source: `${settings.projects_root}/hello` }) })
     expect(dup.status).toBe(409)
+    // A refused add shows its reason and never blanks the page.
+    await app.open('/#/projects')
+    await screen.getByRole('button', { name: 'Add a project' }).click()
+    await screen.getByLabel('Name').fill('Missing')
+    await screen.getByLabel('Slug').fill('missing')
+    await screen.getByLabel('Source').fill(`${settings.projects_root}/does-not-exist`)
+    await screen.getByRole('button', { name: 'Add project' }).click()
+    await expect(screen.getByRole('alert')).toContainText('no such folder')
+    await expect(screen.getByRole('button', { name: 'Add project' })).toBeVisible()
     await call(app.baseUrl, `/projects/${p.id}/review`, 'POST')
     const issue = await until(async () => (await call(app.baseUrl, '/issues')).find((i: { project_id: number | null }) => i.project_id === p.id), 'the review issue')
     const d = await until(async () => {
