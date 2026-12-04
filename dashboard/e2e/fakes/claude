@@ -11,6 +11,11 @@ P="$FIRST
 $(cat)"
 say() { printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":$1,\"num_turns\":1,\"total_cost_usd\":0.01}"; }
 case "$P" in
+  *"Search the web with your search tool"*)
+    # v5 web profile: search only. Echo the args so a test can assert the tool set.
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"WebSearch","input":{"query":"sponsorship market"}}]}}'
+    printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Search findings: the market is fine. ARGS: $*\",\"num_turns\":1,\"total_cost_usd\":0.0}"
+    ;;
   *"POS-RUN: agent_run"*)
     # v5: an agent run. A workspace run writes a file; FAIL_ISSUE in the brief fails plainly.
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"node build.mjs"}}]}}'

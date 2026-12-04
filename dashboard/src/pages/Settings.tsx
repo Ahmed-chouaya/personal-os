@@ -47,6 +47,8 @@ const GENERAL: [string, string, string][] = [
   ['studio_timeout', 'Studio time limit, in minutes', 'A run that hits it keeps the files it had already finished (15 to 240).'],
   ['model', 'Model for background jobs', 'Claude or OpenCode. Chat picks its own model each message.'],
   ['projects_root', 'Folder with your git repositories', 'Leave empty for ~/Projects.'],
+  ['runs_per_issue_day', 'Agent runs per issue per day', 'A rolling 24 hours. 1 to 30; stops one issue from looping.'],
+  ['runs_per_agent_day', 'Agent runs per agent per day', 'A rolling 24 hours. 1 to 200; protects your weekly limit.'],
 ]
 
 function ModelSelect({ value, onChange, tick }: { value: string; onChange: (v: string) => void; tick: number }) {

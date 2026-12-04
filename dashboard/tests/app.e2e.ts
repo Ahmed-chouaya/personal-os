@@ -340,6 +340,38 @@ describe('Personal OS dashboard', { serial: true }, () => {
     await expect(screen.getByText('Hello', { exact: true }).first()).toBeVisible()
   })
 
+  test('a web agent starts from a mention; a refused mention keeps the comment', async ({ app, screen }) => {
+    await call(app.baseUrl, '/settings', 'PUT', { model: 'sonnet' })
+    await call(app.baseUrl, '/agents', 'POST', { slug: 'webby', name: 'Webby', profile: 'web', model: 'sonnet', instructions: 'Research.' }).catch(() => {})
+    const r = await call(app.baseUrl, '/issues', 'POST', { title: 'Market check', description: 'Look into the sponsorship market.' })
+    const c = await call(app.baseUrl, `/issues/${r.id}/comments`, 'POST', { body: '@webby look into the market', attachments: [] })
+    expect(c.job_id).toBeTruthy()
+    const d = await until(async () => {
+      const d = await call(app.baseUrl, `/issues/${r.id}`)
+      return d.runs.some((j: { state: string }) => j.state === 'succeeded') && d
+    }, 'the web run')
+    const run = d.runs.find((j: { state: string }) => j.state === 'succeeded')
+    expect(run.sent_prompt).toContain('@webby look into the market')
+    expect(run.sent_prompt).toContain('Search the web with your search tool')
+    expect(run.output).toContain('--tools WebSearch')
+    expect(run.output).not.toContain('--settings')
+    // The Activity names the agent that ran, not the (absent) assignee.
+    await app.open(`/#/work/${r.id}`)
+    await expect(screen.getByText('Webby').first()).toBeVisible()
+    // An unknown mention stores the comment, warns and runs nothing.
+    const w = await call(app.baseUrl, `/issues/${r.id}/comments`, 'POST', { body: '@nobody look', attachments: [] })
+    expect(w.job_id ?? null).toBeNull()
+    expect(String((w.warnings ?? []).join(' '))).toContain('nobody')
+    // The cap refuses the next mention but keeps the comment.
+    await call(app.baseUrl, '/settings', 'PUT', { runs_per_issue_day: '1' })
+    const cap = await call(app.baseUrl, `/issues/${r.id}/comments`, 'POST', { body: '@webby again', attachments: [] })
+    expect(cap.job_id ?? null).toBeNull()
+    expect(String((cap.warnings ?? []).join(' '))).toContain('limit is 1')
+    const after = await call(app.baseUrl, `/issues/${r.id}`)
+    expect(after.comments.some((x: { body: string }) => x.body === '@webby again')).toBe(true)
+    await call(app.baseUrl, '/settings', 'PUT', { runs_per_issue_day: '6' })
+  })
+
   test('the command palette searches, and Tab switches to asking the chat', async ({ app, screen, browser }) => {
     await app.open('/#/home')
     await browser.keyboard.press('Control+k')

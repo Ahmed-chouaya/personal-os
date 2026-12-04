@@ -190,9 +190,10 @@ impl ReplyFilter {
     }
 }
 
-/// Kinds that need tools: they refuse a model that cannot call them (spec v4.5; studio joins in v4.6).
-pub fn needs_tools(kind: &str) -> bool {
+/// Kinds or profiles that need tools: they refuse a model that cannot call them (v4.5, v4.6, v5).
+pub fn needs_tools(kind: &str, profile: Option<&str>) -> bool {
     matches!(kind, "research" | "task" | "ideas" | "eng_review" | "studio")
+        || (kind == "agent_run" && matches!(profile, Some("web") | Some("workspace")))
 }
 
 /// The OpenCode agent a kind runs as (spec v4.5): a fixed name, system prompt, step budget and permission set.
@@ -207,6 +208,8 @@ pub struct OpenCodeAgent {
 pub fn opencode_agent(kind: &str, profile: Option<&str>) -> Option<OpenCodeAgent> {
     let (name, system, allows, turns): (&'static str, &'static str, Vec<(&'static str, &'static str)>, u32) = match (kind, profile) {
         ("agent_run", Some("workspace")) => ("posd-studio", "You are the author's studio agent. Work only inside your working folder, follow BRIEF.md, and use your skills.", vec![("shell", "*"), ("skill", "*"), ("read", "*"), ("glob", "*"), ("grep", "*"), ("external_directory", "*")], 200),
+        // The web profile searches only; no fetching, no files (v5 mentions/web).
+        ("agent_run", Some("web")) => ("posd-search", "You are the author's research agent. You may search the web; use nothing else.", vec![("websearch", "*")], 30),
         ("agent_run", _) => ("posd-chat", "You are the author's chief of staff. You have no tools: answer from the information you are given.", vec![], 20),
         ("chat", _) => ("posd-chat", "You are the author's chief of staff. You have no tools: answer from the conversation only.", vec![], 3),
         ("brief" | "drafts" | "weekly_review" | "github_profile" | "career" | "creative", _) => ("posd-none", "You are the author's chief of staff. You have no tools: answer from the information you are given.", vec![], 3),
@@ -220,6 +223,11 @@ pub fn opencode_agent(kind: &str, profile: Option<&str>) -> Option<OpenCodeAgent
     permissions.extend(allows.into_iter().map(|(a, r)| serde_json::json!({"action": a, "resource": r, "effect": "allow"})));
     if kind == "eng_review" {
         // Reads outside the working directory are refused even though `read` is allowed.
+        permissions.push(serde_json::json!({"action": "external_directory", "resource": "*", "effect": "deny"}));
+    }
+    if kind == "agent_run" && profile == Some("web") {
+        // No subagent with inherited permissions, and no path outside the (unused) workspace.
+        permissions.push(serde_json::json!({"action": "task", "resource": "*", "effect": "deny"}));
         permissions.push(serde_json::json!({"action": "external_directory", "resource": "*", "effect": "deny"}));
     }
     let mut agent = serde_json::Map::new();
@@ -288,10 +296,32 @@ pub fn failure_reason(e: &str) -> &'static str {
 /// workspace run is wrapped in bubblewrap with the filtering proxy (spec v4.6 §4). `profile` is
 /// `Some("workspace")` or `Some("none")` for `agent_run`, ignored for other kinds.
 #[allow(clippy::too_many_arguments)]
+/// The profile part of a Claude command line, pure so tests can assert it exactly (v5 mentions/web).
+pub fn claude_args(tools: &str, allowed: &[&str], turns: u32, model: &str, effort: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = "-p --output-format stream-json --verbose --strict-mcp-config --setting-sources  --no-session-persistence"
+        .split(' ')
+        .map(String::from)
+        .collect();
+    a.push("--max-turns".into());
+    a.push(turns.to_string());
+    a.push("--tools".into());
+    a.push(tools.into());
+    a.push(format!("--model={model}"));
+    if let Some(e) = effort {
+        a.push(format!("--effort={e}"));
+    }
+    if !allowed.is_empty() {
+        a.push("--allowedTools".into());
+        a.extend(allowed.iter().map(|x| x.to_string()));
+    }
+    a
+}
+
 pub async fn run(bin: &str, model: &str, effort: Option<&str>, kind: &str, profile: Option<&str>, prompt: &str, content: Option<&[serde_json::Value]>, files: &[std::path::PathBuf], sandbox: Option<&Sandbox>, cwd: &Path, out: &Path, cancel: &Notify, on_delta: Option<&(dyn Fn(String) + Send + Sync)>, on_steps: Option<&(dyn Fn(Value) + Send + Sync)>) -> Outcome {
     // The profile table (v5 §2.2): an agent run's tools, turns and timeout depend on its profile.
     let (tools, allowed, turns, default_timeout): (&str, &[&str], u32, std::time::Duration) = match (kind, profile) {
         ("agent_run", Some("workspace")) => ("Bash,Skill,Read", &[], 200, std::time::Duration::from_secs(45 * 60)),
+        ("agent_run", Some("web")) => ("WebSearch", &["WebSearch"], 30, std::time::Duration::from_secs(20 * 60)),
         ("agent_run", _) => ("", &[], 20, std::time::Duration::from_secs(20 * 60)),
         _ => match tools_for(kind) {
             Some(p) => (p.tools, p.allowed, p.turns, p.timeout),
@@ -350,21 +380,12 @@ pub async fn run(bin: &str, model: &str, effort: Option<&str>, kind: &str, profi
     // Prompt goes on stdin: argv is capped at 128 KB per argument. The Claude branch only:
     // an OpenCode run (sandboxed or e2e-plain) is fully built above.
     if !oc {
-        cmd.arg("-p")
-            .args(["--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"])
-            .args(["--max-turns", &turns.to_string(), "--tools", tools])
-            .arg(format!("--model={model}"));
-        if let Some(e) = effort {
-            cmd.arg(format!("--effort={e}"));
-        }
+        cmd.args(claude_args(tools, allowed, turns, model, effort));
         if content.is_some() {
             cmd.args(["--input-format", "stream-json"]);
         }
         if on_delta.is_some() {
             cmd.arg("--include-partial-messages"); // chat streams its reply word by word
-        }
-        if !allowed.is_empty() {
-            cmd.arg("--allowedTools").args(allowed);
         }
         if let Some(s) = studio {
             // Claude studio: the daemon-written settings and the skills plugin (spec v4.4).
@@ -375,7 +396,10 @@ pub async fn run(bin: &str, model: &str, effort: Option<&str>, kind: &str, profi
         if studio.is_none() {
             cmd.arg("Bash");
         }
-        cmd.args(["Write", "Edit", "Read(~/.composio/**)", "Read(~/.ssh/**)", "Read(~/.claude/**)", "Read(~/.local/share/personal-os/**)"]);
+        // The real data folder (honours POS_DATA_DIR), not a hardcoded default path.
+        let data = out.parent().and_then(|p| p.parent()).unwrap_or(out);
+        cmd.args(["Write", "Edit", "Read(~/.composio/**)", "Read(~/.ssh/**)", "Read(~/.claude/**)"]);
+        cmd.arg(format!("Read({}/**)", data.display()));
     }
     cmd.current_dir(cwd)
         .env_clear()
@@ -618,7 +642,32 @@ not json
         // An OpenCode shell step shows the command it ran (spec v4.6 §5).
         let shell = steps_from_transcript(r#"{"type":"tool_use","part":{"tool":"shell","state":{"status":"done","input":{"command":"node build.mjs --scene scene.tsx","workdir":"/w"}}}}"#);
         assert_eq!(shell[0]["detail"], "node build.mjs --scene scene.tsx");
-        assert!(needs_tools("studio") && needs_tools("research"), "studio needs a tool-capable model");
+        assert!(needs_tools("studio", None) && needs_tools("research", None), "studio needs a tool-capable model");
+        assert!(needs_tools("agent_run", Some("web")) && needs_tools("agent_run", Some("workspace")));
+        assert!(!needs_tools("agent_run", Some("none")) && !needs_tools("brief", None));
+    }
+
+    #[test]
+    fn the_web_profile_is_search_only() {
+        let a = claude_args("WebSearch", &["WebSearch"], 30, "sonnet", None);
+        assert!(a.windows(2).any(|w| w[0] == "--tools" && w[1] == "WebSearch"), "{a:?}");
+        assert!(a.windows(2).any(|w| w[0] == "--allowedTools" && w[1] == "WebSearch"), "{a:?}");
+        assert!(!a.iter().any(|x| x.contains("Bash")), "no shell");
+        assert!(!a.iter().any(|x| x == "--settings"), "no studio settings");
+        assert_eq!(a.iter().filter(|x| *x == "--max-turns").count(), 1);
+        assert!(a.contains(&"30".to_string()));
+    }
+
+    #[test]
+    fn the_opencode_web_agent_can_only_search() {
+        let a = opencode_agent("agent_run", Some("web")).unwrap();
+        assert_eq!(a.name, "posd-search");
+        let cfg: serde_json::Value = serde_json::from_str(&a.config).unwrap();
+        let perms = cfg["agents"]["posd-search"]["permissions"].as_array().unwrap();
+        assert!(perms.iter().any(|p| p["action"] == "websearch" && p["effect"] == "allow"));
+        assert!(perms.iter().any(|p| p["action"] == "*" && p["effect"] == "deny"));
+        assert!(perms.iter().any(|p| p["action"] == "task" && p["effect"] == "deny"));
+        assert!(perms.iter().any(|p| p["action"] == "external_directory" && p["effect"] == "deny"));
     }
 
     #[test]

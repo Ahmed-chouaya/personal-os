@@ -373,7 +373,9 @@ async fn retry(State(app): S, Path(id): Path<i64>) -> R {
     // An agent run goes back through the one enqueue function, so every rule applies again (v5 §2.6).
     if j.kind == "agent_run" {
         let new = j.issue_id.ok_or_else(|| bad("this run has no issue"))?;
-        let job = issues::enqueue_run(&c, new, "user").map_err(conflict)?;
+        // Retry the agent that ran, not whoever is assigned now (a mention may have run another).
+        let can = app.canary.lock().unwrap().ok;
+        let job = issues::enqueue_run_as(&c, new, "user", Some(j.agent_id.unwrap_or(0)).filter(|a| *a > 0), can).map_err(conflict)?;
         db::event(&c, Some(job), "retry", &format!("run again from job #{id}"));
         drop(c);
         app.notify();
@@ -975,7 +977,7 @@ async fn accept(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
                 }
                 let _ = c.execute("UPDATE comments SET attachments=?1 WHERE id=?2", params![serde_json::to_string(&copied).unwrap(), cid]);
             }
-            issues::enqueue_run(&c, issue, "user").map(Some).map_err(|e| e.to_string())
+            issues::enqueue_run(&c, issue, "user", app.canary.lock().unwrap().ok).map(Some).map_err(|e| e.to_string())
         }
         "memory" => {
             let text = s("text");
@@ -1189,7 +1191,7 @@ async fn get_settings(State(app): S) -> R {
 }
 
 async fn put_settings(State(app): S, Json(b): Json<HashMap<String, String>>) -> R {
-    let ranges = [("weekly_threshold", 0, 100), ("daily_auto_budget", 0, 100), ("inbox_cap", 1, 100), ("brief_hour", 0, 23), ("post_late_hours", 0, 72), ("studio_timeout", 15, 240)];
+    let ranges = [("weekly_threshold", 0, 100), ("daily_auto_budget", 0, 100), ("inbox_cap", 1, 100), ("brief_hour", 0, 23), ("post_late_hours", 0, 72), ("studio_timeout", 15, 240), ("runs_per_issue_day", 1, 30), ("runs_per_agent_day", 1, 200)];
     for (k, v) in &b {
         if !editable(k) {
             return Err(bad(&format!("unknown setting {k}")));
@@ -1311,7 +1313,10 @@ async fn create_issue(State(app): S, Json(b): Json<NewIssue>) -> R {
     let (id, job_id) = {
         let c = app.db.lock().unwrap();
         if let Some(a) = b.assignee {
-            db::get_agent(&c, a).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))?;
+            let agent = db::get_agent(&c, a).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))?;
+            if agent.profile == "workspace" && !app.canary.lock().unwrap().ok {
+                return Err(conflict("Agent unavailable: the sandbox check failed".into()));
+            }
         }
         if let Some(p) = b.project_id {
             db::project(&c, p).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such project".to_string()))?;
@@ -1324,7 +1329,7 @@ async fn create_issue(State(app): S, Json(b): Json<NewIssue>) -> R {
         let id = c.last_insert_rowid();
         db::issue_event(&c, id, None, "created", &title);
         let job = match b.assignee {
-            Some(_) => Some(issues::enqueue_run(&c, id, "user").map_err(conflict)?),
+            Some(_) => Some(issues::enqueue_run(&c, id, "user", app.canary.lock().unwrap().ok).map_err(conflict)?),
             None => None,
         };
         (id, job)
@@ -1416,7 +1421,7 @@ async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
             if closed(&status) {
                 return Err(conflict("a closed issue cannot be assigned".into()));
             }
-            if issue.private == 1 && agent.profile == "workspace" {
+            if issues::blocks_private(issue.private == 1, &agent.profile) {
                 return Err(conflict("This issue holds private context; open a new issue for a tool agent".into()));
             }
             if agent.profile == "workspace" {
@@ -1456,7 +1461,7 @@ async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
         let mut job = None;
         // A change of agent or project cancels a queued run; restart it when an agent is assigned.
         if (assignee_differs || (project_changed && new_project != issue.project_id)) && new_assignee.is_some() && !closed(&status) {
-            job = Some(issues::enqueue_run(&c, id, "user").map_err(conflict)?);
+            job = Some(issues::enqueue_run(&c, id, "user", app.canary.lock().unwrap().ok).map_err(conflict)?);
         }
         job
     };
@@ -1478,7 +1483,7 @@ async fn run_issue(State(app): S, Path(id): Path<i64>) -> R {
                 }
             }
         }
-        issues::enqueue_run(&c, id, "user").map_err(conflict)?
+        issues::enqueue_run(&c, id, "user", app.canary.lock().unwrap().ok).map_err(conflict)?
     };
     app.notify();
     Ok(Json(json!({"job_id": job_id})))
@@ -1585,7 +1590,7 @@ async fn duplicate_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
         let new = c.last_insert_rowid();
         db::issue_event(&c, new, None, "created", &format!("copy of {}", issue.key));
         let job = match b.assignee {
-            Some(_) => Some(issues::enqueue_run(&c, new, "user").map_err(conflict)?),
+            Some(_) => Some(issues::enqueue_run(&c, new, "user", app.canary.lock().unwrap().ok).map_err(conflict)?),
             None => None,
         };
         (new, job)
@@ -1764,7 +1769,7 @@ async fn review_project(State(app): S, Path(id): Path<i64>) -> R {
         .map_err(err)?;
         let issue = c.last_insert_rowid();
         db::issue_event(&c, issue, None, "created", &format!("review of {}", p.name));
-        issues::enqueue_run(&c, issue, "user").map_err(conflict)?
+        issues::enqueue_run(&c, issue, "user", app.canary.lock().unwrap().ok).map_err(conflict)?
     };
     app.notify();
     Ok(Json(json!({"job_id": job_id})))
@@ -1816,13 +1821,42 @@ async fn add_issue_comment(State(app): S, Path(id): Path<i64>, Json(b): Json<New
     if b.attachments.len() > uploads::MAX_FILES || b.attachments.iter().any(|a| !uploads::valid_id(a)) {
         return Err(bad("an attachment is invalid"));
     }
-    let cid = {
+    let (cid, job_id, warnings) = {
         let c = app.db.lock().unwrap();
         issue_or_404(&c, id)?;
-        issues::add_comment(&c, &app.data, id, body, &b.attachments).map_err(conflict)?
+        // Mentions are resolved before the comment is stored, so nothing is consumed on a refusal.
+        let agents = db::agents(&c).unwrap_or_default();
+        let mut warnings: Vec<String> = vec![];
+        let mut run_as = None;
+        for slug in issues::mentions(body) {
+            match agents.iter().find(|a| a.slug == slug) {
+                None => warnings.push(format!("@{slug} is not an agent; no run started")),
+                Some(a) if a.private_context == 1 => {
+                    warnings.push(format!("@{} reads your private context; run it from the issue page", a.slug));
+                    break;
+                }
+                Some(a) => {
+                    run_as = Some(a.id);
+                    break;
+                }
+            }
+        }
+        let cid = issues::add_comment(&c, &app.data, id, body, &b.attachments).map_err(conflict)?;
+        // A mention that cannot run keeps the comment: a warning, never a lost message.
+        let job = match run_as {
+            Some(a) => match issues::enqueue_run_as(&c, id, "mention", Some(a), app.canary.lock().unwrap().ok) {
+                Ok(j) => Some(j),
+                Err(e) => {
+                    warnings.push(e);
+                    None
+                }
+            },
+            None => None,
+        };
+        (cid, job, warnings)
     };
     app.notify();
-    Ok(Json(json!({"id": cid})))
+    Ok(Json(json!({"id": cid, "job_id": job_id, "warnings": warnings})))
 }
 
 async fn list_agents(State(app): S) -> R {

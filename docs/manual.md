@@ -10,15 +10,20 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - The sidebar filters: Inbox (issues in review), Running (a run is queued or active), All issues, My issues (assigned to you). Agent names sit below.
   - **New issue:** a title, a brief the agent reads, and who it is for. Assigning an agent starts a run immediately.
   - **Issue page:** description, status, assignee and priority (changing any of them is one click), **Run**, the cost of its runs so far, and the activity: your comments, each run with its live steps and the agent's reply, the files it wrote, and status changes.
-  - **Comments** reach the next run, with up to 4 attachments each (images, PDFs, text and video), the newest 20 files in total. A comment written by an agent run shows its name and model, never yours.
+  - **Comments** reach the next run, with up to 4 attachments each (images, PDFs, text and video), the newest 20 files in total. A comment written by an agent run is labelled **Agent**, and each run shows the agent that produced it, never yours.
+  - **Mentions:** a line that starts with `@slug` (the agent's slug, lowercase, 2 to 32 characters) asks that agent to run on the issue, without changing who it is assigned to. Only the first mention line runs, and only in your own comments; the comment that mentioned the agent is always in its brief. A mention that cannot run (unknown agent, the Chief, a private issue, a run already queued, or the daily cap) still saves the comment and shows a warning instead of losing it.
+  - **Run caps:** 6 runs per issue and 30 per agent in a rolling 24 hours by default (Settings, General). A run you cancel before it starts is refunded; everything else counts, so a failing loop stops instead of spending your week.
   - **The agent's own tools:** a workspace run has `./pos comment "<text>"`, `./pos attach <file>` and `./pos status <todo|in_review|blocked|done>` for its issue, limited to 60 calls and 40 MB per run. It cannot cancel or act as you.
   - An issue whose private-context agent (the Chief of staff) ran becomes **private** for good; a workspace agent can never be assigned to it then. The issue page offers **Copy for the Studio**, which opens a fresh untainted issue with the same brief and starts the Studio on it.
   - The chat picks the agent: a workspace agent for anything that produces files, the Chief only for planning and writing, because it has no tools.
   - A finished run puts the issue **in review**; a failed one **blocks** it and offers Try again; cancelling restores the status it had.
 - **Team:** the agents.
   - Built in: the **Chief of staff** (no tools, private context) and the **Studio** (workspace: shell, skills and files in a sandbox). Their slug, profile and private flag are fixed; their instructions and model are yours.
-  - New agents: name, slug, instructions, model (empty = the Settings model), effort, profile (no tools, or workspace), private context, and skills (one by one or every enabled one).
-  - An agent cannot be saved with private context and tools, and a workspace agent never receives private context. Editing is refused while it has a run queued or active.
+  - New agents: name, slug, instructions, model (empty = the Settings model), effort, profile, private context, and skills (one by one or every enabled one). Profiles:
+    - **No tools:** answers from the issue and its comments.
+    - **Web (search):** searches the web with one search tool; it cannot fetch pages, write files, run commands or open a repo. Its reply is the result.
+    - **Workspace:** shell, skills and files in a sandbox. Its reply and `outputs/` are the result.
+  - Only the no-tools profile can hold private context; web and workspace agents never receive it. Only a workspace agent can load skills. Editing is refused while it has a run queued or active.
 - **Projects:** repos an agent may review.
   - **Add:** a name, a slug (lowercase letters, digits and dashes; 2 to 32), a source (a folder inside your projects folder, or `https://github.com/owner/repo`) and an optional branch. The daemon clones a private **mirror** of it into its own data folder; your working copy is never touched.
   - **Review now** opens an issue and runs a workspace agent in a disposable copy of the branch's committed tree. The copy has no remote, no hooks and no credentials, so the agent can read the code but only hand back a patch in `outputs/`. Nothing is pushed.
@@ -54,7 +59,7 @@ The left rail switches pages. Most pages have a list column, a main view, and so
   - A search box.
 - **Opportunities:** grouped as Testing now, New and Decided. Each one has a status (New, Testing, Worth it, Dropped) and notes. Open ones feed the weekly review. **Make it an issue** turns one into an issue (once), linked both ways; the opportunity then leaves the weekly-review prompt.
 - **Settings:**
-  - **General:** limits (pause threshold, daily runs, inbox cap), brief hour, late-post window, model for background jobs, projects folder, and single-key shortcuts on or off.
+  - **General:** limits (pause threshold, daily runs, inbox cap, agent runs per issue and per agent per day), brief hour, late-post window, model for background jobs, projects folder, and single-key shortcuts on or off.
   - **Schedules:** one autopilot per department: how often, an optional agent to run it (otherwise the usual job), **Run now**, and **Turn it back on** when it paused itself. An autopilot pauses after 5 failed runs in a row and appears in Needs you; 0 days turns it off. An Engineering review can name a **project** instead of your busiest repo, but only when it runs on an agent.
   - **Accounts and permissions:** connect any app through Composio and choose which read-only actions the chat may use.
   - **Goals and memory:** edit goals.md and memory.md.

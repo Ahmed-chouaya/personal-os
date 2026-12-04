@@ -108,6 +108,10 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("kokoro_dir", ""),
     // How long a studio run may take, in minutes (v4.6 fix: a 30 s narrated promo outgrew 45).
     ("studio_timeout", "90"),
+    // Agent runs per issue and per agent in a rolling 24 hours (v5 mentions/web). A stored 0 or junk
+    // clamps to 1, so the cap can never be disabled by accident.
+    ("runs_per_issue_day", "6"),
+    ("runs_per_agent_day", "30"),
     // Cadence per job kind in days; 0 disables it. For the brief any value above 0 means daily.
     ("every.brief", "1"),
     ("every.weekly_review", "7"),
@@ -717,6 +721,13 @@ pub fn setting_i64(c: &Connection, key: &str) -> i64 {
     setting(c, key).trim().parse().unwrap_or_else(|_| {
         SETTINGS.iter().find(|(k, _)| *k == key).and_then(|(_, d)| d.parse().ok()).unwrap_or(0)
     })
+}
+
+/// A clamped numeric setting. The clamp is the point: a stored 0, -1 or "abc" must not turn a cap
+/// into "refuse everything" or a limit into "unlimited".
+pub fn capped(c: &Connection, key: &str, lo: i64, hi: i64, default: i64) -> i64 {
+    let raw = setting(c, key);
+    raw.trim().parse::<i64>().unwrap_or(default).clamp(lo, hi)
 }
 
 pub fn set_setting(c: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {

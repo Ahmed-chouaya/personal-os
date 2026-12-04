@@ -1,6 +1,7 @@
 # v5 phase 2 follow-up: the web profile, mentions, run caps
 
-* **Status:** Draft 3: integration and security reviews resolved. Needs the author's go.
+* **Status:** Built 2026-12-04. Integration and security reviews resolved. `cargo test` 90, `npm
+  run e2e` 26. The OpenCode `posd-search` permission canary is run on the live daemon after install.
 * **Why:** a workspace agent can touch files and shell; a no-tools agent can only think. The missing
   middle is a **research agent** that can search but change nothing. Comments cannot call anyone
   today (only the chat card can start a run), and nothing in Rust stops a mention or an assignment

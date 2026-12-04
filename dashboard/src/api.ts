@@ -176,7 +176,7 @@ export interface Agent {
   model: string | null
   effort: string | null
   skills: string
-  profile: 'none' | 'workspace'
+  profile: 'none' | 'web' | 'workspace'
   private_context: number
   builtin: number
   available?: boolean
@@ -189,6 +189,9 @@ export interface Comment {
   body: string
   attachments: string
   created_at: number
+  /** v5 phase 2: "author" or "agent", and the run that wrote it. */
+  source?: 'author' | 'agent'
+  author_run_id?: number | null
 }
 
 export interface IssueDetail {

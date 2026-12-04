@@ -125,7 +125,16 @@ function IssueView({ id, tick, runSteps, agents, projects, nav }: { id: number; 
   const comment = () => {
     if (!text.trim()) return
     const ids = files.filter(f => f.id).map(f => f.id!)
-    act(() => api(`/issues/${id}/comments`, 'POST', { body: text, attachments: ids }).then(() => { setText(''); setFiles([]) }))
+    setBusy(true); setErr(null)
+    api<{ id: number; job_id?: number | null; warnings?: string[] }>(`/issues/${id}/comments`, 'POST', { body: text, attachments: ids })
+      .then(r => {
+        // The comment is stored whatever happened to a mention; a warning, never lost text.
+        setText(''); setFiles([])
+        if (r.warnings?.length) toast.warning('Comment saved', { description: r.warnings.join(' ') })
+        else if (r.job_id) toast.success('Run queued')
+        reload()
+      }, e => setErr(friendlyError(e)))
+      .finally(() => setBusy(false))
   }
   if (!issue) return <Section f={d}>{() => null}</Section>
   const running = issue.run_state !== 'none'
@@ -176,11 +185,11 @@ function IssueView({ id, tick, runSteps, agents, projects, nav }: { id: number; 
       <section aria-label="Activity" className="flex flex-col gap-4">
         <h3 className="text-sm font-semibold text-muted-foreground">Activity</h3>
         {(detail?.events ?? []).length === 0 && <p className="text-sm text-muted-foreground">Nothing yet.</p>}
-        <Timeline detail={detail!} runSteps={runSteps} nav={nav} />
+        <Timeline detail={detail!} runSteps={runSteps} agents={agents} nav={nav} />
       </section>
 
       <section aria-label="Comment" className="rounded-2xl border bg-card">
-        <Textarea rows={3} value={text} onChange={e => setText(e.target.value)} placeholder="Add a comment for the agent…" aria-label="Comment" className="border-0 focus-visible:ring-0" />
+        <Textarea rows={3} value={text} onChange={e => setText(e.target.value)} placeholder="Add a comment, or @slug on its own line to ask an agent…" aria-label="Comment" className="border-0 focus-visible:ring-0" />
         <div className="flex flex-wrap items-center gap-2 border-t px-3 py-2">
           <input ref={pick} type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm,video/quicktime,application/pdf,.txt,.md,.csv,.json,.yaml,.yml,.toml,.xml,.html,.css,.js,.jsx,.ts,.tsx,.py,.rs,.go,.java,.rb,.php,.sh,.sql,.log" className="hidden" onChange={e => { if (e.target.files) void add(e.target.files); e.target.value = '' }} />
           <Button variant="ghost" size="sm" onClick={() => pick.current?.click()}><Paperclip className="size-4" />Attach</Button>
@@ -196,12 +205,12 @@ function IssueView({ id, tick, runSteps, agents, projects, nav }: { id: number; 
 const RUN_STATE: Record<string, [string, 'run' | 'needs' | 'bad' | 'ok' | 'faint']> = { queued: ['Queued', 'faint'], running: ['Running', 'run'], succeeded: ['Finished', 'ok'], failed: ['Failed', 'bad'], cancelled: ['Cancelled', 'faint'] }
 
 /** Comments, runs (with live steps), status changes and files, oldest first. */
-function Timeline({ detail, runSteps, nav: _nav }: { detail: IssueDetail; runSteps: Record<number, { id?: string; tool?: string; detail?: string; state?: string }[]>; nav: (p: string) => void }) {
+function Timeline({ detail, runSteps, agents, nav: _nav }: { detail: IssueDetail; runSteps: Record<number, { id?: string; tool?: string; detail?: string; state?: string }[]>; agents: Agent[]; nav: (p: string) => void }) {
   const rows: { ts: number; node: React.ReactNode }[] = []
   for (const c of detail.comments) {
     let atts: { name: string; kind: string }[] = []
     try { atts = JSON.parse(c.attachments) } catch { /* ignore */ }
-    rows.push({ ts: c.created_at, node: <div key={`c${c.id}`} className="rounded-2xl bg-muted/50 p-3 text-sm"><p className="whitespace-pre-wrap">{c.body}</p>{atts.length > 0 && <p className="mt-1 text-xs text-muted-foreground">Attached: {atts.map(a => a.name).join(', ')}</p>}</div> })
+    rows.push({ ts: c.created_at, node: <div key={`c${c.id}`} className={c.source === 'agent' ? 'rounded-2xl border border-dashed bg-muted/30 p-3 text-sm' : 'rounded-2xl bg-muted/50 p-3 text-sm'}>{c.source === 'agent' && <p className="mb-1 text-xs font-medium text-muted-foreground">Agent</p>}<p className="whitespace-pre-wrap">{c.body}</p>{atts.length > 0 && <p className="mt-1 text-xs text-muted-foreground">Attached: {atts.map(a => a.name).join(', ')}</p>}</div> })
   }
   for (const r of detail.runs) {
     const [label, tone] = RUN_STATE[r.state] ?? [r.state, 'faint']
@@ -210,11 +219,11 @@ function Timeline({ detail, runSteps, nav: _nav }: { detail: IssueDetail; runSte
       ts: r.finished_at ?? r.started_at ?? r.created_at,
       node: (
         <div key={`r${r.id}`} className="rounded-2xl border p-3">
-          <div className="flex items-center gap-2 text-sm"><Dot tone={tone} /><span className="font-medium">{label}</span><span className="text-muted-foreground">{r.model ?? ''}</span><span className="flex-1" /><span className="text-xs text-faint">{ago(r.finished_at ?? r.started_at ?? r.created_at)}</span></div>
+          <div className="flex items-center gap-2 text-sm"><Dot tone={tone} /><span className="font-medium">{label}</span><span className="text-muted-foreground">{agents.find(a => a.id === r.agent_id)?.name ?? ''}</span><span className="text-muted-foreground">{r.model ?? ''}</span><span className="flex-1" /><span className="text-xs text-faint">{ago(r.finished_at ?? r.started_at ?? r.created_at)}</span></div>
           {steps.length > 0 && <ol className="mt-2 flex flex-col gap-0.5 text-xs text-muted-foreground">{steps.slice(-8).map((s, i) => <li key={`${s.id ?? i}`} className="truncate"><span className="font-medium text-foreground">{s.tool ?? s.state}</span> {s.detail ?? ''}</li>)}</ol>}
           {r.output && r.state !== 'running' && <p className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap text-[13.5px] leading-6 text-foreground/90">{r.output}</p>}
           {r.state === 'failed' && r.error && <p className="mt-2 text-sm text-bad">{r.error}</p>}
-          {r.state === 'failed' && <Button size="sm" variant="outline" className="mt-2" onClick={() => api(`/jobs/${r.id}/retry`, 'POST').then(() => location.reload())}><RotateCcw className="size-3.5" />Try again</Button>}
+          {r.state === 'failed' && <Button size="sm" variant="outline" className="mt-2" onClick={() => api<{ job_id?: number }>(`/jobs/${r.id}/retry`, 'POST').then(v => { if (v.job_id) location.reload(); else toast.warning('Not queued', { description: 'This run cannot be retried now.' }) }, e => toast.error('Not queued', { description: friendlyError(e) }))}><RotateCcw className="size-3.5" />Try again</Button>}
         </div>
       ),
     })

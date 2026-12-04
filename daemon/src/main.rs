@@ -267,11 +267,19 @@ async fn scheduler(app: Arc<App>) {
                                     if issue == 0 { continue; }
                                     // The autopilot's current project is what the run reviews.
                                     let _ = c.execute("UPDATE issues SET project_id=?1 WHERE id=?2", params![a.project_id, issue]);
-                                    if let Ok(job) = issues::enqueue_run(&c, issue, "auto") {
-                                        let focus = format!("Autopilot: {}\n\n{public}", d.title);
-                                        let _ = c.execute("UPDATE jobs SET autopilot_id=?1, prompt=?2 WHERE id=?3", params![a.id, focus, job]);
-                                        autopilots::started(&c, &a, job);
-                                        launched = true;
+                                    match issues::enqueue_run(&c, issue, "auto", app.canary.lock().unwrap().ok) {
+                                        Ok(job) => {
+                                            let focus = format!("Autopilot: {}\n\n{public}", d.title);
+                                            let _ = c.execute("UPDATE jobs SET autopilot_id=?1, prompt=?2 WHERE id=?3", params![a.id, focus, job]);
+                                            autopilots::started(&c, &a, job);
+                                            launched = true;
+                                        }
+                                        // A cap or refusal would otherwise retry this autopilot every minute
+                                        // without an event, because `next_at` never advances.
+                                        Err(e) => {
+                                            autopilots::skip(&c, &a, now);
+                                            reason = format!("paused: {e}");
+                                        }
                                     }
                                 }
                             }
@@ -411,8 +419,8 @@ async fn worker(app: Arc<App>) {
                 app.notify();
                 continue;
             }
-            // The taint rule at run time too: a private issue never reaches a workspace agent.
-            if issue.private == 1 && agent.profile == "workspace" {
+            // The taint rule at run time too, against the job's snapshot (not a live agent edit).
+            if issues::blocks_private(issue.private == 1, job.profile.as_deref().unwrap_or("none")) {
                 *app.running.lock().unwrap() = None;
                 finish(&app, &job, runner::Outcome::Crashed("This issue holds private context; open a new issue for a tool agent".into(), runner::RunResult::default()));
                 app.notify();
@@ -424,7 +432,7 @@ async fn worker(app: Arc<App>) {
                 app.notify();
                 continue;
             }
-            if agent.private_context == 1 {
+            if job.private_context == Some(1) {
                 issues::taint(&c, issue.id);
             }
             // The comments' attachments, newest first, at most 20, freshly named in this job.
@@ -451,56 +459,60 @@ async fn worker(app: Arc<App>) {
             continue;
         }
         // A model that cannot call tools cannot do the kinds that need them; refuse before spending a run.
-        let needs_tools = runner::needs_tools(&job.kind) || (job.kind == "agent_run" && job.profile.as_deref() == Some("workspace"));
+        let needs_tools = runner::needs_tools(&job.kind, job.profile.as_deref());
         if oc && needs_tools && app.catalog(false).await.find(&model).is_some_and(|m| !m.tools) {
             *app.running.lock().unwrap() = None;
             finish(&app, &job, runner::Outcome::Crashed(format!("{} cannot use tools; pick another model for {} jobs", model, job.kind), runner::RunResult::default()));
             app.notify();
             continue;
         }
-        // A fresh sandboxed workspace, or a plain failure before anything runs.
-        let sandbox = if workspace_run {
-            let (brief, skills) = match &issue_ctx {
-                Some((issue, agent)) => {
-                    let private = if agent.private_context == 1 {
-                        let status = sched::gate_reason(&c, db::now()).map(|r| format!("Background work paused: {r}")).unwrap_or_else(|| "Background work allowed.".into());
-                        let connected = connectors::connections()
-                            .map(|v| v.as_object().map(|o| o.iter().filter(|(_, x)| x["connected"] == true).map(|(k, _)| k.clone()).collect::<Vec<_>>().join(", ")).unwrap_or_default())
-                            .unwrap_or_default();
-                        Some(issues::private_context(&app.goals(), &app.file("memory"), &status, &connected))
-                    } else {
-                        None
-                    };
-                    let public = sched::section(&app.goals(), "Public profile");
-                    // A project issue gets its checkout named in the brief; a missing mirror fails
-                    // the run before anything is prepared.
-                    let project = match job.project_id {
-                        Some(id) => match db::project(&c, id) {
-                            Ok(Some(p)) => match projects::resolve(&app.data, &p) {
-                                Ok(sha) => Some((p.name, sha)),
-                                Err(e) => {
-                                    *app.running.lock().unwrap() = None;
-                                    finish(&app, &job, runner::Outcome::Crashed(e, runner::RunResult::default()));
-                                    app.notify();
-                                    continue;
-                                }
-                            },
-                            _ => None,
+        // Every agent run gets the full brief (any profile): the issue, comments and earlier output.
+        // The workspace, skills and pos client stay workspace-only.
+        let (mut brief, skills) = match (&issue_ctx, job.kind.as_str()) {
+            (Some((issue, agent)), "agent_run") => {
+                let private = if job.private_context == Some(1) && job.profile.as_deref() == Some("none") {
+                    let status = sched::gate_reason(&c, db::now()).map(|r| format!("Background work paused: {r}")).unwrap_or_else(|| "Background work allowed.".into());
+                    let connected = connectors::connections()
+                        .map(|v| v.as_object().map(|o| o.iter().filter(|(_, x)| x["connected"] == true).map(|(k, _)| k.clone()).collect::<Vec<_>>().join(", ")).unwrap_or_default())
+                        .unwrap_or_default();
+                    Some(issues::private_context(&app.goals(), &app.file("memory"), &status, &connected))
+                } else {
+                    None
+                };
+                let public = sched::section(&app.goals(), "Public profile");
+                // A project issue gets its checkout named in the brief; a missing mirror fails
+                // the run before anything is prepared.
+                let project = match job.project_id {
+                    Some(id) => match db::project(&c, id) {
+                        Ok(Some(p)) => match projects::resolve(&app.data, &p) {
+                            Ok(sha) => Some((p.name, sha)),
+                            Err(e) => {
+                                *app.running.lock().unwrap() = None;
+                                finish(&app, &job, runner::Outcome::Crashed(e, runner::RunResult::default()));
+                                app.notify();
+                                continue;
+                            }
                         },
-                        None => None,
-                    };
-                    (issues::brief_for(&c, issue, agent, &public, private.as_deref(), project), issues::expand_skills(agent, &studio::enabled_skill_slugs(&app.data)))
-                }
-                None => (String::new(), Vec::new()),
-            };
-            // An agent run gets the whole brief on stdin (spec §2.3). An autopilot's focus text
-            // survives as a section, so the scheduler's per-run ask reaches the agent.
-            let mut brief = brief;
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let mention = issues::last_mention(&c, issue.id, &agent.slug, job.created_at);
+                let skills = if workspace_run { issues::expand_skills(agent, &studio::enabled_skill_slugs(&app.data)) } else { Vec::new() };
+                (issues::brief_for(&c, issue, agent, &job, &public, private.as_deref(), project, mention), skills)
+            }
+            _ => (String::new(), Vec::new()),
+        };
+        if job.kind == "agent_run" {
+            // An autopilot's focus text survives as a section, so its per-run ask reaches the agent.
             if job.source == "auto" && !job.prompt.trim().is_empty() && job.prompt.trim() != issue_ctx.as_ref().map(|(i, _)| i.description.as_str()).unwrap_or("") {
                 brief.push_str(&format!("\n## This run's focus\n\n{}\n", job.prompt.trim()));
             }
             prompt = brief.clone();
             let _ = c.execute("UPDATE jobs SET sent_prompt=?1 WHERE id=?2", params![prompt, job.id]);
+        }
+        // A fresh sandboxed workspace, or a plain failure before anything runs.
+        let sandbox = if workspace_run {
             match studio::prepare(&app.data, &c, &job, &brief, &skills, oc) {
                 Ok(s) => Some(s),
                 Err(e) => {
