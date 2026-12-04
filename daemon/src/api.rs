@@ -1,4 +1,4 @@
-use crate::{App, actions, chat, connectors, db, sched, uploads};
+use crate::{App, actions, chat, connectors, db, issues, sched, uploads};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -64,11 +64,21 @@ pub async fn serve(app: Arc<App>) {
         .route("/tools/{slug}", put(set_tool))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/topics/unpause", post(unpause))
+        .route("/issues", get(list_issues).post(create_issue))
+        .route("/issues/{id}", get(issue_detail).put(update_issue))
+        .route("/issues/{id}/run", post(run_issue))
+        .route("/issues/{id}/comments", post(add_issue_comment))
+        .route("/agents", get(list_agents).post(create_agent))
+        .route("/agents/{id}", put(update_agent))
+        .route("/agents/{id}/delete", post(delete_agent))
+        .route("/skills", get(list_skills))
+        .route("/sandbox/recheck", post(recheck_sandbox))
         .route("/ws", get(ws));
     let router = Router::new()
         .nest("/api", api)
         .route("/creatives/{file}", get(creative))
         .route("/attachments/{job}/{n}", get(attachment))
+        .route("/comment-attachments/{cid}/{n}", get(comment_attachment))
         .route("/deliverables/{id}", get(deliverable))
         .fallback_service(ServeDir::new(&dist).fallback(ServeFile::new(format!("{dist}/index.html"))))
         .layer(middleware::from_fn(guard))
@@ -166,7 +176,7 @@ async fn job(State(app): S, Path(id): Path<i64>) -> R {
 }
 
 /// Kinds that may be retried. Chat turns and account reads are not: the author re-asks instead.
-const RETRYABLE: &[&str] = &["task", "creative", "studio", "brief", "weekly_review", "eng_review", "drafts", "github_profile", "career", "ideas", "research"];
+const RETRYABLE: &[&str] = &["task", "creative", "studio", "brief", "weekly_review", "eng_review", "drafts", "github_profile", "career", "ideas", "research", "agent_run"];
 
 #[derive(Deserialize)]
 struct ChatReq {
@@ -347,6 +357,15 @@ async fn retry(State(app): S, Path(id): Path<i64>) -> R {
         drop(c);
         app.notify();
         return Ok(Json(json!({"ok": true, "proposal": true})));
+    }
+    // An agent run goes back through the one enqueue function, so every rule applies again (v5 §2.6).
+    if j.kind == "agent_run" {
+        let new = j.issue_id.ok_or_else(|| bad("this run has no issue"))?;
+        let job = issues::enqueue_run(&c, new, "user").map_err(conflict)?;
+        db::event(&c, Some(job), "retry", &format!("run again from job #{id}"));
+        drop(c);
+        app.notify();
+        return Ok(Json(json!({"ok": true, "job_id": job})));
     }
     let new = db::add_job(&c, &j.source, &j.kind, j.topic.as_deref(), &j.title, &j.prompt, j.priority).map_err(err)?;
     if let Some(t) = j.thread_id {
@@ -838,6 +857,43 @@ async fn accept(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
                 .map(Some)
                 .map_err(|e| e.to_string())
         }
+        "create_issue" => {
+            let title = s("title");
+            let desc = s("description");
+            let slug = s("agent_slug");
+            let c = app.db.lock().unwrap();
+            let agent = db::agent_by_slug(&c, &slug).map_err(err)?.ok_or_else(|| bad("no such agent"))?;
+            if agent.profile == "workspace" {
+                let can = app.canary.lock().unwrap().clone();
+                if !can.ok {
+                    return Err(conflict(format!("Agent unavailable: {}", can.reason)));
+                }
+            }
+            c.execute(
+                "INSERT INTO issues(title,description,status,priority,assignee_agent,thread_id,created_at,updated_at) VALUES(?1,?2,'todo','none',?3,?4,?5,?5)",
+                params![title, desc, agent.id, thread, db::now()],
+            )
+            .map_err(err)?;
+            let issue = c.last_insert_rowid();
+            db::issue_event(&c, issue, Some(from_job), "created", &format!("from chat: {title}"));
+            // The chat message's files go into the issue's first comment, so they reach the run's inputs (v5 §2.5).
+            let atts: Vec<uploads::Attachment> = db::get_job(&c, from_job).ok().flatten().and_then(|j| j.attachments).and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
+            c.execute("INSERT INTO comments(issue_id,body,attachments,created_at) VALUES(?1,?2,'[]',?3)", params![issue, "From the chat message.", db::now()]).map_err(err)?;
+            let cid = c.last_insert_rowid();
+            if !atts.is_empty() {
+                let cdir = app.data.join("issues").join(issue.to_string()).join("comments").join(cid.to_string()).join("attachments");
+                let _ = std::fs::create_dir_all(&cdir);
+                let mut copied = vec![];
+                for (i, a) in atts.iter().enumerate() {
+                    let src = app.data.join("jobs").join(from_job.to_string()).join("attachments").join(&a.file);
+                    if std::fs::copy(&src, cdir.join(i.to_string())).is_ok() {
+                        copied.push(uploads::Attachment { name: a.name.clone(), kind: a.kind.clone(), mime: a.mime.clone(), size: a.size, file: i.to_string() });
+                    }
+                }
+                let _ = c.execute("UPDATE comments SET attachments=?1 WHERE id=?2", params![serde_json::to_string(&copied).unwrap(), cid]);
+            }
+            issues::enqueue_run(&c, issue, "user").map(Some).map_err(|e| e.to_string())
+        }
         "memory" => {
             let text = s("text");
             let date = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -1096,17 +1152,472 @@ async fn unpause(State(app): S, Json(b): Json<Topic>) -> R {
     Ok(Json(json!({"ok": true})))
 }
 
-async fn ws(State(app): S, up: WebSocketUpgrade) -> impl IntoResponse {
-    let mut rx = app.changed.subscribe();
-    up.on_upgrade(move |mut socket| async move {
-        loop {
-            match rx.recv().await {
-                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if socket.send(Message::Text(r#"{"type":"changed"}"#.into())).await.is_err() {
-                        break;
+// ---- v5 phase 1: issues, agents, comments ----
+
+fn conflict(m: String) -> (StatusCode, String) {
+    (StatusCode::CONFLICT, m)
+}
+
+fn issue_or_404(c: &rusqlite::Connection, id: i64) -> Result<db::Issue, (StatusCode, String)> {
+    db::get_issue(c, id).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such issue".to_string()))
+}
+
+async fn list_issues(State(app): S, Query(q): Query<HashMap<String, String>>) -> R {
+    let c = app.db.lock().unwrap();
+    let mut conds: Vec<String> = vec![];
+    let mut args: Vec<rusqlite::types::Value> = vec![];
+    if let Some(s) = q.get("status").filter(|s| !s.is_empty()) {
+        if !issues::STATUSES.contains(&s.as_str()) {
+            return Err(bad("unknown status"));
+        }
+        conds.push(format!("i.status=?{}", args.len() + 1));
+        args.push(rusqlite::types::Value::Text(s.clone()));
+    }
+    match q.get("assignee").map(|s| s.as_str()) {
+        Some("you") => conds.push("i.assignee_agent IS NULL".into()),
+        Some(a) if !a.is_empty() => {
+            let id: i64 = a.parse().map_err(|_| bad("assignee must be you or an agent id"))?;
+            conds.push(format!("i.assignee_agent=?{}", args.len() + 1));
+            args.push(rusqlite::types::Value::Integer(id));
+        }
+        _ => {}
+    }
+    let sql = if conds.is_empty() { "1".to_string() } else { conds.join(" AND ") };
+    let list = db::issues(&c, &sql, rusqlite::params_from_iter(args)).map_err(err)?;
+    Ok(Json(json!(list)))
+}
+
+#[derive(Deserialize)]
+struct NewIssue {
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    assignee: Option<i64>,
+    #[serde(default)]
+    priority: Option<String>,
+}
+
+async fn create_issue(State(app): S, Json(b): Json<NewIssue>) -> R {
+    let title = b.title.trim().to_string();
+    if title.is_empty() || title.chars().count() > 200 {
+        return Err(bad("title must be 1..200 characters"));
+    }
+    if b.description.chars().count() > 20_000 {
+        return Err(bad("description is too long"));
+    }
+    let priority = b.priority.unwrap_or_else(|| "none".into());
+    if !issues::PRIORITIES.contains(&priority.as_str()) {
+        return Err(bad("unknown priority"));
+    }
+    let (id, job_id) = {
+        let c = app.db.lock().unwrap();
+        if let Some(a) = b.assignee {
+            db::get_agent(&c, a).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))?;
+        }
+        c.execute(
+            "INSERT INTO issues(title,description,status,priority,assignee_agent,created_at,updated_at) VALUES(?1,?2,'todo',?3,?4,?5,?5)",
+            params![title, b.description, priority, b.assignee, db::now()],
+        )
+        .map_err(err)?;
+        let id = c.last_insert_rowid();
+        db::issue_event(&c, id, None, "created", &title);
+        let job = match b.assignee {
+            Some(_) => Some(issues::enqueue_run(&c, id, "user").map_err(conflict)?),
+            None => None,
+        };
+        (id, job)
+    };
+    app.notify();
+    Ok(Json(json!({"id": id, "job_id": job_id})))
+}
+
+async fn issue_detail(State(app): S, Path(id): Path<i64>) -> R {
+    let c = app.db.lock().unwrap();
+    let issue = issue_or_404(&c, id)?;
+    let comments = issues::comments(&c, id).map_err(err)?;
+    let runs = db::jobs_where(&c, "issue_id=?1 AND kind='agent_run' ORDER BY id", [id]).map_err(err)?;
+    let deliverables = crate::studio::list(&c, "job_id IN (SELECT id FROM jobs WHERE issue_id=?1)", [id]);
+    let events: Vec<Value> = c
+        .prepare("SELECT id,ts,job_id,kind,message FROM events WHERE issue_id=?1 ORDER BY id")
+        .and_then(|mut st| {
+            st.query_map([id], |r| Ok(json!({"id": r.get::<_, i64>(0)?, "ts": r.get::<_, i64>(1)?, "job_id": r.get::<_, Option<i64>>(2)?, "kind": r.get::<_, String>(3)?, "message": r.get::<_, String>(4)?})))?
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Json(json!({"issue": issue, "comments": comments, "runs": runs, "deliverables": deliverables, "events": events})))
+}
+
+async fn update_issue(State(app): S, Path(id): Path<i64>, body: Bytes) -> R {
+    let v: Value = if body.iter().all(|b| b.is_ascii_whitespace()) { json!({}) } else { serde_json::from_slice(&body).map_err(|e| bad(&e.to_string()))? };
+    let job_id = {
+        let c = app.db.lock().unwrap();
+        let issue = issue_or_404(&c, id)?;
+        // Title and description.
+        let mut title = issue.title.clone();
+        if let Some(t) = v.get("title") {
+            let t = t.as_str().ok_or(bad("title must be text"))?.trim().to_string();
+            if t.is_empty() || t.chars().count() > 200 {
+                return Err(bad("title must be 1..200 characters"));
+            }
+            title = t;
+        }
+        let mut description = issue.description.clone();
+        if let Some(d) = v.get("description") {
+            let d = d.as_str().ok_or(bad("description must be text"))?;
+            if d.chars().count() > 20_000 {
+                return Err(bad("description is too long"));
+            }
+            description = d.to_string();
+        }
+        let mut priority = issue.priority.clone();
+        if let Some(p) = v.get("priority") {
+            let p = p.as_str().ok_or(bad("priority must be text"))?;
+            if !issues::PRIORITIES.contains(&p) {
+                return Err(bad("unknown priority"));
+            }
+            priority = p.to_string();
+        }
+        let mut status = issue.status.clone();
+        if let Some(s) = v.get("status") {
+            let s = s.as_str().ok_or(bad("status must be text"))?;
+            if !issues::STATUSES.contains(&s) {
+                return Err(bad("unknown status"));
+            }
+            status = s.to_string();
+        }
+        // Assignee: absent = unchanged, null = you, a number = that agent.
+        let (assignee_changed, new_assignee) = match v.get("assignee") {
+            None => (false, issue.assignee_agent),
+            Some(Value::Null) => (true, None),
+            Some(Value::Number(n)) => (true, Some(n.as_i64().ok_or(bad("assignee must be an agent id"))?)),
+            Some(_) => return Err(bad("assignee must be an agent id or null")),
+        };
+        let closed = |s: &str| s == "done" || s == "cancelled";
+        if let (true, Some(a)) = (assignee_changed, new_assignee) {
+            let agent = db::get_agent(&c, a).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))?;
+            if closed(&status) {
+                return Err(conflict("a closed issue cannot be assigned".into()));
+            }
+            if issue.private == 1 && agent.profile == "workspace" {
+                return Err(conflict("This issue holds private context; open a new issue for a tool agent".into()));
+            }
+            if agent.profile == "workspace" {
+                let can = app.canary.lock().unwrap().clone();
+                if !can.ok {
+                    return Err(conflict(format!("Agent unavailable: {}", can.reason)));
+                }
+            }
+        }
+        // A run that is queued or active blocks an assignee change; a queued one is cancelled.
+        let assignee_differs = assignee_changed && new_assignee != issue.assignee_agent;
+        if assignee_differs {
+            if issue.run_state == "running" {
+                return Err(conflict("A run is active for this issue; wait for it or stop it first".into()));
+            }
+            let _ = c.execute("UPDATE jobs SET state='cancelled', error='assignee changed', finished_at=?1 WHERE issue_id=?2 AND kind='agent_run' AND state='queued'", params![db::now(), id]);
+        }
+        // Closing an issue cancels its queued run; an active one gets the stop signal.
+        if closed(&status) && status != issue.status {
+            let _ = c.execute("UPDATE jobs SET state='cancelled', error='issue closed', finished_at=?1 WHERE issue_id=?2 AND kind='agent_run' AND state='queued'", params![db::now(), id]);
+            if issue.run_state == "running" {
+                if let Some((jid, n)) = app.running.lock().unwrap().clone() {
+                    if jid == issue.last_run_id.unwrap_or(-1) {
+                        n.notify_one();
                     }
                 }
-                Err(_) => break,
+            }
+        }
+        c.execute(
+            "UPDATE issues SET title=?1, description=?2, status=?3, priority=?4, assignee_agent=?5, updated_at=?6 WHERE id=?7",
+            params![title, description, status, priority, new_assignee, db::now(), id],
+        )
+        .map_err(err)?;
+        if status != issue.status {
+            db::issue_event(&c, id, None, "status", &format!("{} → {}", issue.status, status));
+        }
+        let mut job = None;
+        if assignee_differs {
+            if let Some(a) = new_assignee {
+                let _ = a;
+                job = Some(issues::enqueue_run(&c, id, "user").map_err(conflict)?);
+            }
+        }
+        job
+    };
+    app.notify();
+    Ok(Json(json!({"ok": true, "job_id": job_id})))
+}
+
+async fn run_issue(State(app): S, Path(id): Path<i64>) -> R {
+    let job_id = {
+        let c = app.db.lock().unwrap();
+        let issue = issue_or_404(&c, id)?;
+        if let Some(aid) = issue.assignee_agent {
+            if let Some(a) = db::get_agent(&c, aid).map_err(err)? {
+                if a.profile == "workspace" {
+                    let can = app.canary.lock().unwrap().clone();
+                    if !can.ok {
+                        return Err(conflict(format!("Agent unavailable: {}", can.reason)));
+                    }
+                }
+            }
+        }
+        issues::enqueue_run(&c, id, "user").map_err(conflict)?
+    };
+    app.notify();
+    Ok(Json(json!({"job_id": job_id})))
+}
+
+#[derive(Deserialize)]
+struct NewComment {
+    body: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
+async fn add_issue_comment(State(app): S, Path(id): Path<i64>, Json(b): Json<NewComment>) -> R {
+    let body = b.body.trim();
+    if body.is_empty() || body.chars().count() > 10_000 {
+        return Err(bad("a comment is 1..10000 characters"));
+    }
+    if b.attachments.len() > uploads::MAX_FILES || b.attachments.iter().any(|a| !uploads::valid_id(a)) {
+        return Err(bad("an attachment is invalid"));
+    }
+    let cid = {
+        let c = app.db.lock().unwrap();
+        issue_or_404(&c, id)?;
+        issues::add_comment(&c, &app.data, id, body, &b.attachments).map_err(conflict)?
+    };
+    app.notify();
+    Ok(Json(json!({"id": cid})))
+}
+
+async fn list_agents(State(app): S) -> R {
+    let c = app.db.lock().unwrap();
+    let can = app.canary.lock().unwrap().clone();
+    let out: Vec<Value> = db::agents(&c)
+        .map_err(err)?
+        .into_iter()
+        .map(|a| {
+            let available = a.profile != "workspace" || can.ok;
+            let mut v = json!(a);
+            v["available"] = json!(available);
+            v["reason"] = json!(if available { "" } else { can.reason.as_str() });
+            v
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+/// Reads the agent body (create/update) and validates everything that needs the catalog or store.
+async fn agent_fields(app: &App, v: &Value, existing: Option<&db::Agent>) -> Result<(String, String, String, String, Option<String>, Option<String>, Vec<String>, String, bool), (StatusCode, String)> {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|x| x.trim().to_string());
+    let slug = s("slug").or_else(|| existing.map(|a| a.slug.clone())).unwrap_or_default();
+    if !issues::valid_slug(&slug) {
+        return Err(bad("the slug is 2 to 32 characters: lowercase letters, digits and dashes"));
+    }
+    let name = s("name").or_else(|| existing.map(|a| a.name.clone())).unwrap_or_default();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err(bad("the name is 1..120 characters"));
+    }
+    let instructions = s("instructions").or_else(|| existing.map(|a| a.instructions.clone())).unwrap_or_default();
+    if instructions.chars().count() > 20_000 {
+        return Err(bad("the instructions are too long"));
+    }
+    let emoji = s("emoji").or_else(|| existing.map(|a| a.emoji.clone())).unwrap_or_default();
+    let model = match v.get("model") {
+        Some(Value::Null) | None => existing.and_then(|a| a.model.clone()),
+        Some(Value::String(m)) => Some(m.clone()),
+        _ => return Err(bad("model must be text or null")),
+    };
+    let effort = match v.get("effort") {
+        Some(Value::Null) | None => existing.and_then(|a| a.effort.clone()),
+        Some(Value::String(e)) => Some(e.clone()),
+        _ => return Err(bad("effort must be text or null")),
+    };
+    if let Some(m) = &model {
+        if m.contains('/') {
+            let cat = app.catalog(false).await;
+            crate::models::check(Some(&cat), m, effort.as_deref()).map_err(|e| bad(&e))?;
+        } else if !crate::valid_model(m) {
+            return Err(bad("model must be a Claude model name or an OpenCode provider/model"));
+        }
+    } else if effort.as_deref().is_some_and(|e| !crate::valid_effort(e)) {
+        return Err(bad("effort must be low, medium, high, xhigh or max"));
+    }
+    let skills: Vec<String> = match v.get("skills") {
+        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        Some(Value::Null) | None => existing.map(|a| serde_json::from_str(&a.skills).unwrap_or_default()).unwrap_or_default(),
+        _ => return Err(bad("skills must be a list")),
+    };
+    let enabled = enabled_skills(&app.data);
+    for sk in &skills {
+        if sk != "*" && !enabled.contains(sk) {
+            return Err(bad(&format!("unknown or disabled skill: {sk}")));
+        }
+    }
+    let profile = s("profile").or_else(|| existing.map(|a| a.profile.clone())).unwrap_or_else(|| "none".into());
+    let private = v.get("private_context").and_then(|x| x.as_bool()).or_else(|| existing.map(|a| a.private_context == 1)).unwrap_or(false);
+    issues::validate_agent(&profile, private, &skills, existing.map(|a| a.profile.as_str()), existing.map(|a| a.private_context == 1)).map_err(|e| bad(&e))?;
+    Ok((slug, name, emoji, instructions, model, effort, skills, profile, private))
+}
+
+fn enabled_skills(data: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(data.join("skills"))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    std::fs::read_to_string(e.path().join(".pos-skill.json"))
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .is_some_and(|v| v["enabled"] == true)
+                        && e.path().join("SKILL.md").is_file()
+                })
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn create_agent(State(app): S, Json(v): Json<Value>) -> R {
+    let (slug, name, emoji, instructions, model, effort, skills, profile, private) = agent_fields(&app, &v, None).await?;
+    let id = {
+        let c = app.db.lock().unwrap();
+        if db::agent_by_slug(&c, &slug).map_err(err)?.is_some() {
+            return Err(conflict("that slug is taken".into()));
+        }
+        c.execute(
+            "INSERT INTO agents(slug,name,emoji,instructions,model,effort,skills,profile,private_context,builtin,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,?10)",
+            params![slug, name, emoji, instructions, model, effort, serde_json::to_string(&skills).unwrap(), profile, private as i64, db::now()],
+        )
+        .map_err(err)?;
+        c.last_insert_rowid()
+    };
+    app.notify();
+    Ok(Json(json!({"id": id})))
+}
+
+async fn update_agent(State(app): S, Path(id): Path<i64>, Json(v): Json<Value>) -> R {
+    let existing = { db::get_agent(&app.db.lock().unwrap(), id).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))? };
+    let (slug, name, emoji, instructions, model, effort, skills, profile, private) = agent_fields(&app, &v, Some(&existing)).await?;
+    {
+        let c = app.db.lock().unwrap();
+        if existing.builtin == 1 && slug != existing.slug {
+            return Err(bad("a built-in agent's slug cannot change"));
+        }
+        if let Some(other) = db::agent_by_slug(&c, &slug).map_err(err)? {
+            if other.id != id {
+                return Err(conflict("that slug is taken".into()));
+            }
+        }
+        let busy: i64 = c
+            .query_row("SELECT count(*) FROM jobs WHERE agent_id=?1 AND kind='agent_run' AND state IN ('queued','running')", [id], |r| r.get(0))
+            .unwrap_or(0);
+        if busy > 0 {
+            return Err(conflict("this agent has a run queued or active; wait for it first".into()));
+        }
+        c.execute(
+            "UPDATE agents SET slug=?1,name=?2,emoji=?3,instructions=?4,model=?5,effort=?6,skills=?7,profile=?8,private_context=?9,updated_at=?10 WHERE id=?11",
+            params![slug, name, emoji, instructions, model, effort, serde_json::to_string(&skills).unwrap(), profile, private as i64, db::now(), id],
+        )
+        .map_err(err)?;
+    }
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn delete_agent(State(app): S, Path(id): Path<i64>) -> R {
+    {
+        let c = app.db.lock().unwrap();
+        let a = db::get_agent(&c, id).map_err(err)?.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".to_string()))?;
+        if a.builtin == 1 {
+            return Err(conflict("a built-in agent cannot be deleted".into()));
+        }
+        let open: i64 = c
+            .query_row("SELECT count(*) FROM issues WHERE assignee_agent=?1 AND status NOT IN ('done','cancelled')", [id], |r| r.get(0))
+            .unwrap_or(0);
+        if open > 0 {
+            return Err(conflict(format!("this agent is assigned to {open} open issue(s)")));
+        }
+        c.execute("DELETE FROM agents WHERE id=?1", [id]).map_err(err)?;
+    }
+    app.notify();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn list_skills(State(app): S) -> R {
+    let out: Vec<Value> = std::fs::read_dir(app.data.join("skills"))
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let meta: Value = serde_json::from_str(&std::fs::read_to_string(e.path().join(".pos-skill.json")).ok()?).ok()?;
+                    Some(json!({
+                        "slug": e.file_name().to_string_lossy(),
+                        "enabled": meta["enabled"] == true,
+                        "licence": meta["licence"].as_str().unwrap_or(""),
+                        "note": meta["note"].as_str().unwrap_or(""),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Json(json!(out)))
+}
+
+async fn recheck_sandbox(State(app): S) -> R {
+    *app.canary.lock().unwrap() = crate::Canary { version: None, ok: true, reason: String::new() };
+    Ok(Json(json!({"ok": true})))
+}
+
+/// A comment's attachment, served outside /api like /attachments.
+async fn comment_attachment(State(app): S, Path((cid, n)): Path<(i64, usize)>) -> Response {
+    let (issue_id, atts): (i64, Vec<uploads::Attachment>) = {
+        let c = app.db.lock().unwrap();
+        match c.query_row("SELECT issue_id, attachments FROM comments WHERE id=?1", [cid], |r| Ok((r.get(0)?, r.get::<_, String>(1)?))) {
+            Ok((i, a)) => (i, serde_json::from_str(&a).unwrap_or_default()),
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        }
+    };
+    let Some(a) = atts.get(n) else { return StatusCode::NOT_FOUND.into_response() };
+    let path = app.data.join("issues").join(issue_id.to_string()).join("comments").join(cid.to_string()).join("attachments").join(&a.file);
+    match std::fs::read(&path) {
+        Ok(bytes) if a.kind == "image" || a.kind == "video" => ([(header::CONTENT_TYPE, a.mime.clone())], bytes).into_response(),
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, a.mime.clone()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", a.name.replace('"', "")))],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn ws(State(app): S, up: WebSocketUpgrade) -> impl IntoResponse {
+    let mut rx = app.changed.subscribe();
+    let mut steps = app.steps.subscribe();
+    up.on_upgrade(move |mut socket| async move {
+        loop {
+            tokio::select! {
+                r = rx.recv() => match r {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if socket.send(Message::Text(r#"{"type":"changed"}"#.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                // v5 §3: a run's steps, batched by the runner at ~150 ms.
+                s = steps.recv() => match s {
+                    Ok((job_id, steps)) => {
+                        let msg = json!({"type": "run", "job_id": job_id, "steps": steps});
+                        if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                },
             }
         }
     })

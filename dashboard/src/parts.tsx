@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, Brain, Check, Clapperboard, Clock, Download, Globe, Image as ImageIcon, Info, KeyRound, Play, RotateCcw, Send, X } from 'lucide-react'
+import { AlertTriangle, Brain, Check, CircleDot, Clapperboard, Clock, Download, Globe, Image as ImageIcon, Info, KeyRound, Play, RotateCcw, Send, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -14,13 +14,14 @@ import { Act, friendlyError, Kbd, SafeResponse, useOnline } from './ui'
 
 const PLATFORM: Record<string, string> = { linkedin: 'LinkedIn', x: 'X', reddit: 'Reddit' }
 // Needs you moves to the next item after an action, so the confirmation has to outlive the card.
-const DONE: Record<string, string> = { research: 'Sent to the web researcher', memory: 'Saved to memory', creative: 'Image requested', read: 'Reading the account', studio: 'Studio job queued' }
-const KIND_ICON = { research: Globe, memory: Brain, creative: ImageIcon, read: KeyRound, post: Send, studio: Clapperboard }
+const DONE: Record<string, string> = { research: 'Sent to the web researcher', memory: 'Saved to memory', creative: 'Image requested', read: 'Reading the account', studio: 'Studio job queued', create_issue: 'Issue created, run queued' }
+const KIND_ICON = { research: Globe, memory: Brain, creative: ImageIcon, read: KeyRound, post: Send, studio: Clapperboard, create_issue: CircleDot }
 
 function payloadText(p: Proposal) {
   const v = p.payload
   if (p.kind === 'research') return String(v.query ?? '')
   if (p.kind === 'creative' || p.kind === 'studio') return String(v.brief ?? '')
+  if (p.kind === 'create_issue') return `${String(v.title ?? '')}\n\n${String(v.description ?? '')}`
   if (p.kind === 'memory' || p.kind === 'post') return String(v.text ?? '')
   return JSON.stringify(v.args ?? {}, null, 2)
 }
@@ -84,7 +85,7 @@ export function ProposalView({ p, compact = false, active = false, onDone }: { p
       {pending && mode !== 'schedule' && (
         <div className={cn('flex flex-wrap items-center gap-2', compact ? 'border-t px-4 py-3' : 'sticky bottom-0 -mx-8 mt-6 border-t bg-background/90 px-8 py-3 backdrop-blur')}>
           {mode === 'view' && <>
-            <Act variant="default" k={active ? 'A' : undefined} onRun={async () => (p.kind === 'post' ? setMode('schedule') : accept())}>{p.kind === 'post' ? 'Open schedule form' : p.kind === 'research' ? 'Send' : p.kind === 'memory' ? 'Save' : p.kind === 'read' ? 'Read' : p.kind === 'studio' ? 'Make it' : 'Make image'}</Act>
+            <Act variant="default" k={active ? 'A' : undefined} onRun={async () => (p.kind === 'post' ? setMode('schedule') : accept())}>{p.kind === 'post' ? 'Open schedule form' : p.kind === 'research' ? 'Send' : p.kind === 'memory' ? 'Save' : p.kind === 'read' ? 'Read' : p.kind === 'studio' ? 'Make it' : p.kind === 'create_issue' ? 'Create it' : 'Make image'}</Act>
             {editable && <Button variant="outline" size="sm" disabled={!online} onClick={() => setMode('edit')}>Edit{active && <Kbd k="E" />}</Button>}
             <span className="flex-1" />
             <Button variant="ghost" size="sm" disabled={!online} onClick={() => setMode('reject')}>Not this one{active && <Kbd k="R" />}</Button>

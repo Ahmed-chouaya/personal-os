@@ -56,6 +56,24 @@ CREATE TABLE IF NOT EXISTS deliverables(
   id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL,
   size INTEGER NOT NULL, file TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS deliverables_job ON deliverables(job_id);
+-- v5 phase 1: issues, agents and comments.
+CREATE TABLE IF NOT EXISTS issues(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'todo', priority TEXT NOT NULL DEFAULT 'none',
+  assignee_agent INTEGER,                 -- NULL = you
+  private INTEGER NOT NULL DEFAULT 0,
+  thread_id INTEGER,                      -- the chat thread whose card created it
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS issues_status ON issues(status, id);
+CREATE TABLE IF NOT EXISTS agents(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, emoji TEXT NOT NULL DEFAULT '',
+  instructions TEXT NOT NULL DEFAULT '', model TEXT, effort TEXT, skills TEXT NOT NULL DEFAULT '[]',
+  profile TEXT NOT NULL DEFAULT 'none', private_context INTEGER NOT NULL DEFAULT 0,
+  builtin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS comments(
+  id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL, body TEXT NOT NULL,
+  attachments TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS comments_issue ON comments(issue_id);
 ";
 
 /// User-editable settings with defaults. Values are stored as text.
@@ -104,7 +122,31 @@ fn migrate(c: &Connection) {
     let _ = c.execute("ALTER TABLE jobs ADD COLUMN attachments TEXT", []);
     // v4.4: a studio file attached to a post.
     let _ = c.execute("ALTER TABLE actions ADD COLUMN deliverable_id INTEGER", []);
+    // v5 phase 1: a run is a job; its issue, agent and the permissions copied at queue time.
+    let _ = c.execute("ALTER TABLE jobs ADD COLUMN issue_id INTEGER", []);
+    let _ = c.execute("ALTER TABLE jobs ADD COLUMN agent_id INTEGER", []);
+    let _ = c.execute("ALTER TABLE jobs ADD COLUMN profile TEXT", []);
+    let _ = c.execute("ALTER TABLE jobs ADD COLUMN private_context INTEGER", []);
+    let _ = c.execute("ALTER TABLE jobs ADD COLUMN prev_status TEXT", []);
+    let _ = c.execute("ALTER TABLE jobs ADD COLUMN failure_reason TEXT", []);
+    let _ = c.execute("CREATE INDEX IF NOT EXISTS jobs_issue ON jobs(issue_id)", []);
+    let _ = c.execute("ALTER TABLE events ADD COLUMN issue_id INTEGER", []);
+    // The built-in agents (spec §1): neither can be deleted; their profile and private flag are fixed.
+    let now = now();
+    let _ = c.execute(
+        "INSERT OR IGNORE INTO agents(slug,name,emoji,instructions,model,effort,skills,profile,private_context,builtin,created_at,updated_at)
+         VALUES('chief','Chief of staff','',?,NULL,NULL,'[]','none',1,1,?,?)",
+        params![CHIEF_INSTRUCTIONS, now, now],
+    );
+    let _ = c.execute(
+        "INSERT OR IGNORE INTO agents(slug,name,emoji,instructions,model,effort,skills,profile,private_context,builtin,created_at,updated_at)
+         VALUES('studio','Studio','🎬',?,NULL,NULL,'[\"*\"]','workspace',0,1,?,?)",
+        params![STUDIO_INSTRUCTIONS, now, now],
+    );
 }
+
+pub const CHIEF_INSTRUCTIONS: &str = "You are the author's chief of staff. Turn rough asks into clear, small issues with a concrete outcome. You have no tools: work only from what you are given.";
+pub const STUDIO_INSTRUCTIONS: &str = "You are the author's studio agent. Work only inside your working folder, follow BRIEF.md, and use your skills to make the files the brief asks for.";
 
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -139,9 +181,16 @@ pub struct Job {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub attachments: Option<String>,
+    /// v5: the issue this run belongs to, the agent, and the permissions copied at queue time.
+    pub issue_id: Option<i64>,
+    pub agent_id: Option<i64>,
+    pub profile: Option<String>,
+    pub private_context: Option<i64>,
+    pub prev_status: Option<String>,
+    pub failure_reason: Option<String>,
 }
 
-pub const JOB_COLS: &str = "id,source,kind,topic,title,prompt,priority,state,created_at,started_at,finished_at,attempts,error,output,session_id,num_turns,cost_usd,score,score_reason,score_note,scored_at,thread_id,sent_prompt,dismissed_at,model,effort,attachments";
+pub const JOB_COLS: &str = "id,source,kind,topic,title,prompt,priority,state,created_at,started_at,finished_at,attempts,error,output,session_id,num_turns,cost_usd,score,score_reason,score_note,scored_at,thread_id,sent_prompt,dismissed_at,model,effort,attachments,issue_id,agent_id,profile,private_context,prev_status,failure_reason";
 
 pub fn row_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     Ok(Job {
@@ -172,6 +221,12 @@ pub fn row_job(r: &rusqlite::Row) -> rusqlite::Result<Job> {
         model: r.get(24)?,
         effort: r.get(25)?,
         attachments: r.get(26)?,
+        issue_id: r.get(27)?,
+        agent_id: r.get(28)?,
+        profile: r.get(29)?,
+        private_context: r.get(30)?,
+        prev_status: r.get(31)?,
+        failure_reason: r.get(32)?,
     })
 }
 
@@ -183,6 +238,122 @@ pub fn jobs_where(c: &Connection, cond: &str, p: impl rusqlite::Params) -> rusql
 pub fn get_job(c: &Connection, id: i64) -> rusqlite::Result<Option<Job>> {
     Ok(jobs_where(c, "id=?1", [id])?.into_iter().next())
 }
+
+/// v5: an event tied to an issue as well as the run that caused it.
+pub fn issue_event(c: &Connection, issue_id: i64, job_id: Option<i64>, kind: &str, msg: &str) {
+    let _ = c.execute("INSERT INTO events(ts,job_id,kind,message,issue_id) VALUES(?1,?2,?3,?4,?5)", params![now(), job_id, kind, msg, issue_id]);
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Agent {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub emoji: String,
+    pub instructions: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// JSON list of skill slugs; `["*"]` means every enabled skill.
+    pub skills: String,
+    /// "none" or "workspace".
+    pub profile: String,
+    pub private_context: i64,
+    pub builtin: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub const AGENT_COLS: &str = "id,slug,name,emoji,instructions,model,effort,skills,profile,private_context,builtin,created_at,updated_at";
+
+pub fn row_agent(r: &rusqlite::Row) -> rusqlite::Result<Agent> {
+    Ok(Agent {
+        id: r.get(0)?,
+        slug: r.get(1)?,
+        name: r.get(2)?,
+        emoji: r.get(3)?,
+        instructions: r.get(4)?,
+        model: r.get(5)?,
+        effort: r.get(6)?,
+        skills: r.get(7)?,
+        profile: r.get(8)?,
+        private_context: r.get(9)?,
+        builtin: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+    })
+}
+
+pub fn agents(c: &Connection) -> rusqlite::Result<Vec<Agent>> {
+    let mut st = c.prepare(&format!("SELECT {AGENT_COLS} FROM agents ORDER BY builtin DESC, name"))?;
+    st.query_map([], row_agent)?.collect()
+}
+
+pub fn get_agent(c: &Connection, id: i64) -> rusqlite::Result<Option<Agent>> {
+    let mut st = c.prepare(&format!("SELECT {AGENT_COLS} FROM agents WHERE id=?1"))?;
+    let mut it = st.query_map([id], row_agent)?;
+    it.next().transpose()
+}
+
+pub fn agent_by_slug(c: &Connection, slug: &str) -> rusqlite::Result<Option<Agent>> {
+    let mut st = c.prepare(&format!("SELECT {AGENT_COLS} FROM agents WHERE slug=?1"))?;
+    let mut it = st.query_map([slug], row_agent)?;
+    it.next().transpose()
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Issue {
+    pub id: i64,
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub priority: String,
+    pub assignee_agent: Option<i64>,
+    pub private: i64,
+    pub thread_id: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// "none" | "queued" | "running": whether an agent run is queued or active for this issue.
+    pub run_state: String,
+    pub last_run_id: Option<i64>,
+}
+
+const ISSUE_SELECT: &str = "SELECT i.id, i.title, i.description, i.status, i.priority, i.assignee_agent, i.private, i.thread_id,
+  i.created_at, i.updated_at,
+  (SELECT state FROM jobs WHERE issue_id=i.id AND kind='agent_run' AND state IN ('queued','running') ORDER BY id DESC LIMIT 1),
+  (SELECT id FROM jobs WHERE issue_id=i.id AND kind='agent_run' ORDER BY id DESC LIMIT 1)";
+
+pub fn row_issue(r: &rusqlite::Row) -> rusqlite::Result<Issue> {
+    let id: i64 = r.get(0)?;
+    let run_state: Option<String> = r.get(10)?;
+    Ok(Issue {
+        id,
+        key: format!("POS-{id}"),
+        title: r.get(1)?,
+        description: r.get(2)?,
+        status: r.get(3)?,
+        priority: r.get(4)?,
+        assignee_agent: r.get(5)?,
+        private: r.get(6)?,
+        thread_id: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+        run_state: run_state.unwrap_or_else(|| "none".into()),
+        last_run_id: r.get(11)?,
+    })
+}
+
+pub fn issues(c: &Connection, cond: &str, p: impl rusqlite::Params) -> rusqlite::Result<Vec<Issue>> {
+    let mut st = c.prepare(&format!("{ISSUE_SELECT} FROM issues i WHERE {cond} ORDER BY i.id DESC"))?;
+    st.query_map(p, row_issue)?.collect()
+}
+
+pub fn get_issue(c: &Connection, id: i64) -> rusqlite::Result<Option<Issue>> {
+    let mut st = c.prepare(&format!("{ISSUE_SELECT} FROM issues i WHERE i.id=?1"))?;
+    let mut it = st.query_map([id], row_issue)?;
+    it.next().transpose()
+}
+
 
 pub fn add_job(c: &Connection, source: &str, kind: &str, topic: Option<&str>, title: &str, prompt: &str, priority: i64) -> rusqlite::Result<i64> {
     c.execute(
@@ -230,11 +401,27 @@ pub fn set_setting(c: &Connection, key: &str, value: &str) -> rusqlite::Result<(
 }
 
 /// On startup: jobs left `running` by a crash or reboot are requeued, or failed after 2 attempts.
-/// Studio jobs never requeue: their workspace is gone and a rerun spends real time (v4.4 §9 B6).
-pub fn recover(c: &Connection) -> rusqlite::Result<()> {
+/// Studio and agent runs never requeue: their workspace is gone and a rerun spends real time.
+/// A finished agent run survives a crash: its transcript's last result is trusted (v5 §2.6).
+pub fn recover(c: &Connection, data: &Path) -> rusqlite::Result<()> {
     for j in jobs_where(c, "state='running'", [])? {
-        let (state, msg) = if j.kind == "studio" {
-            ("failed", "interrupted; press Try again")
+        if j.kind == "agent_run" {
+            if let Some((output, ok)) = transcript_result(data, j.id) {
+                if ok {
+                    // The run finished just before the crash: keep its work, collect its files.
+                    let names = crate::studio::collect(data, c, j.id, &crate::studio::workspace(j.id));
+                    c.execute("UPDATE jobs SET state='succeeded', output=?1, error=NULL, finished_at=?2 WHERE id=?3", params![output, now(), j.id])?;
+                    event(c, Some(j.id), "recovered", "finished before the restart; kept as succeeded");
+                    if !names.is_empty() {
+                        event(c, Some(j.id), "deliverables", &names.join(", "));
+                    }
+                    crate::issues::finish_run(c, &j, "succeeded");
+                    continue;
+                }
+            }
+        }
+        let (state, msg) = if j.kind == "studio" || j.kind == "agent_run" {
+            ("failed", "Interrupted; press Try again")
         } else if j.attempts < 2 {
             ("queued", "interrupted; requeued")
         } else {
@@ -242,8 +429,26 @@ pub fn recover(c: &Connection) -> rusqlite::Result<()> {
         };
         c.execute("UPDATE jobs SET state=?1, error=?2 WHERE id=?3", params![state, msg, j.id])?;
         event(c, Some(j.id), "interrupted", msg);
+        if j.kind == "agent_run" {
+            crate::issues::finish_run(c, &j, "failed");
+        }
     }
     Ok(())
+}
+
+/// The last result event of a transcript: (output, success).
+fn transcript_result(data: &Path, job: i64) -> Option<(String, bool)> {
+    let text = std::fs::read_to_string(data.join("jobs").join(job.to_string()).join("transcript.jsonl")).ok()?;
+    let mut found = None;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v["type"] == "result" {
+            let out = v["result"].as_str().unwrap_or("").to_string();
+            let ok = v["is_error"].as_bool() == Some(false) && v["subtype"].as_str() == Some("success");
+            found = Some((out, ok));
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -266,7 +471,7 @@ mod tests {
         c.execute("UPDATE jobs SET state='running', attempts=2 WHERE id=?1", [b]).unwrap();
         let s = add_job(&c, "user", "studio", None, "s", "p", 1).unwrap();
         c.execute("UPDATE jobs SET state='running', attempts=1 WHERE id=?1", [s]).unwrap();
-        recover(&c).unwrap();
+        recover(&c, std::env::temp_dir().as_path()).unwrap();
         assert_eq!(get_job(&c, a).unwrap().unwrap().state, "queued");
         assert_eq!(get_job(&c, b).unwrap().unwrap().state, "failed");
         assert_eq!(get_job(&c, s).unwrap().unwrap().state, "failed", "studio jobs never requeue");

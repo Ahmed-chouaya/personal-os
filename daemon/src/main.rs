@@ -3,6 +3,7 @@ mod api;
 mod chat;
 mod connectors;
 mod db;
+mod issues;
 mod models;
 mod ocsandbox;
 mod runner;
@@ -17,6 +18,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast};
 
+/// Sandbox canary state (spec v5 §6): checked once per engine version, reset on restart.
+#[derive(Default, Clone)]
+pub struct Canary {
+    pub version: Option<String>,
+    pub ok: bool,
+    pub reason: String,
+}
+
 pub struct App {
     pub db: Db,
     pub data: PathBuf,
@@ -30,6 +39,10 @@ pub struct App {
     /// Discovered Claude and OpenCode models, with when they were probed (spec v4.3).
     pub models: tokio::sync::Mutex<Option<(std::time::Instant, models::Catalog)>>,
     pub opencode: Option<String>,
+    /// Live run step batches: (job id, steps), as v5 §3 pushes them over the WebSocket.
+    pub steps: broadcast::Sender<(i64, serde_json::Value)>,
+    /// The workspace sandbox canary (v5 §6); `ok` starts true until a check proves otherwise.
+    pub canary: Mutex<Canary>,
 }
 
 impl App {
@@ -97,7 +110,8 @@ async fn main() {
 
 async fn serve(data: PathBuf) {
     let c = open_db(&data);
-    db::recover(&c).expect("recover jobs");
+    // Recovery before the workspace sweep: a run that finished just before a crash still has its files.
+    db::recover(&c, &data).expect("recover jobs");
     studio::sweep();
     db::event(&c, None, "daemon", "started");
     actions::recover(&c);
@@ -109,7 +123,7 @@ async fn serve(data: PathBuf) {
     // claude_path is config-only (env), never writable through the API.
     let claude = std::env::var("POS_CLAUDE").unwrap_or_else(|_| "claude".into());
     let db_path = data.join("posd.db");
-    let app = Arc::new(App { db: Arc::new(Mutex::new(c)), data, changed: broadcast::channel(64).0, running: Mutex::new(None), claude, db_path, deltas: broadcast::channel(1024).0, models: tokio::sync::Mutex::new(None), opencode: models::opencode_bin() });
+    let app = Arc::new(App { db: Arc::new(Mutex::new(c)), data, changed: broadcast::channel(64).0, running: Mutex::new(None), claude, db_path, deltas: broadcast::channel(1024).0, models: tokio::sync::Mutex::new(None), opencode: models::opencode_bin(), steps: broadcast::channel(256).0, canary: Mutex::new(Canary { version: None, ok: true, reason: String::new() }) });
     tokio::spawn(worker(app.clone()));
     // POS_SCHEDULER=off: no auto jobs at all (isolated test daemons; schedules are also settable per kind).
     if std::env::var("POS_SCHEDULER").as_deref() != Ok("off") {
@@ -225,7 +239,7 @@ async fn worker(app: Arc<App>) {
                 })
             })
         };
-        let Some((job, prompt)) = picked else {
+        let Some((mut job, mut prompt)) = picked else {
             // Every enqueue calls app.notify(); the sleep only catches due retries and gate changes.
             tokio::select! { _ = tokio::time::sleep(Duration::from_secs(3)) => {}, _ = woke.recv() => {} }
             continue;
@@ -242,26 +256,105 @@ async fn worker(app: Arc<App>) {
         let model = if model_arg(&chosen) { chosen } else { "sonnet".into() };
         let oc = model.contains('/');
         let effort = job.effort.as_deref().filter(|e| if oc { safe_arg(e) } else { valid_effort(e) });
+
+        // v5: an agent run starts from its issue and agent. The permissions were copied at queue time.
+        let mut issue_ctx: Option<(db::Issue, db::Agent)> = None;
+        if job.kind == "agent_run" {
+            let issue = job.issue_id.and_then(|id| db::get_issue(&c, id).ok().flatten());
+            let agent = job.agent_id.and_then(|id| db::get_agent(&c, id).ok().flatten());
+            let (issue, agent) = match (issue, agent) {
+                (Some(i), Some(a)) => (i, a),
+                (Some(_), None) => {
+                    *app.running.lock().unwrap() = None;
+                    finish(&app, &job, runner::Outcome::Crashed("Agent unavailable: the agent was deleted".into(), runner::RunResult::default()));
+                    app.notify();
+                    continue;
+                }
+                _ => {
+                    *app.running.lock().unwrap() = None;
+                    finish(&app, &job, runner::Outcome::Crashed("Interrupted; press Try again".into(), runner::RunResult::default()));
+                    app.notify();
+                    continue;
+                }
+            };
+            // Closed while queued: cancelled, never run (spec §2.6).
+            if issue.status == "done" || issue.status == "cancelled" {
+                *app.running.lock().unwrap() = None;
+                let _ = c.execute("UPDATE jobs SET state='cancelled', error='issue closed', finished_at=?1 WHERE id=?2", params![db::now(), job.id]);
+                db::event(&c, Some(job.id), "cancelled", "the issue was closed before the run started");
+                app.notify();
+                continue;
+            }
+            // The taint rule at run time too: a private issue never reaches a workspace agent.
+            if issue.private == 1 && agent.profile == "workspace" {
+                *app.running.lock().unwrap() = None;
+                finish(&app, &job, runner::Outcome::Crashed("This issue holds private context; open a new issue for a tool agent".into(), runner::RunResult::default()));
+                app.notify();
+                continue;
+            }
+            if let Err(e) = issues::start_run(&c, &job) {
+                *app.running.lock().unwrap() = None;
+                finish(&app, &job, runner::Outcome::Crashed(e.to_string(), runner::RunResult::default()));
+                app.notify();
+                continue;
+            }
+            if agent.private_context == 1 {
+                issues::taint(&c, issue.id);
+            }
+            // The comments' attachments, newest first, at most 20, freshly named in this job.
+            match issues::pickup_attachments(&c, &app.data, issue.id, &dir) {
+                Ok(atts) => {
+                    let json = (!atts.is_empty()).then(|| serde_json::to_string(&atts).unwrap());
+                    let _ = c.execute("UPDATE jobs SET attachments=?1 WHERE id=?2", params![json, job.id]);
+                    job.attachments = json;
+                }
+                Err(e) => db::event(&c, Some(job.id), "attachments", &e),
+            }
+            issue_ctx = Some((issue, agent));
+        }
+
+        // Runs that need the workspace sandbox: studio, and agent runs with the workspace profile.
+        let workspace_run = job.kind == "studio" || (job.kind == "agent_run" && job.profile.as_deref() == Some("workspace"));
         // Model gates before any workspace is prepared (spec v4.6 §5): no wasted auth copy.
         // The provider gate is part of the sandbox stack (the allowlist only covers OpenCode
         // providers), so it is skipped under the e2e gate like everything else in ocsandbox.
-        if oc && job.kind == "studio" && studio::sandbox_on() && !ocsandbox::provider_ok(&model) {
+        if oc && workspace_run && studio::sandbox_on() && !ocsandbox::provider_ok(&model) {
             *app.running.lock().unwrap() = None;
             finish(&app, &job, runner::Outcome::Crashed(format!("Studio on OpenCode supports the OpenCode providers; {model} is not one. Pick an opencode model or a Claude model."), runner::RunResult::default()));
             app.notify();
             continue;
         }
         // A model that cannot call tools cannot do the kinds that need them; refuse before spending a run.
-        if oc && runner::needs_tools(&job.kind) && app.catalog(false).await.find(&model).is_some_and(|m| !m.tools) {
+        let needs_tools = runner::needs_tools(&job.kind) || (job.kind == "agent_run" && job.profile.as_deref() == Some("workspace"));
+        if oc && needs_tools && app.catalog(false).await.find(&model).is_some_and(|m| !m.tools) {
             *app.running.lock().unwrap() = None;
             finish(&app, &job, runner::Outcome::Crashed(format!("{} cannot use tools; pick another model for {} jobs", model, job.kind), runner::RunResult::default()));
             app.notify();
             continue;
         }
-        // Studio: a fresh sandboxed workspace, or a plain failure before anything runs.
-        let sandbox = if job.kind == "studio" {
-            let prepared = { let c = app.db.lock().unwrap(); studio::prepare(&app.data, &c, &job, &sched::section(&app.goals(), "Public profile"), oc) };
-            match prepared {
+        // A fresh sandboxed workspace, or a plain failure before anything runs.
+        let sandbox = if workspace_run {
+            let (brief, skills) = match &issue_ctx {
+                Some((issue, agent)) => {
+                    let private = if agent.private_context == 1 {
+                        let status = sched::gate_reason(&c, db::now()).map(|r| format!("Background work paused: {r}")).unwrap_or_else(|| "Background work allowed.".into());
+                        let connected = connectors::connections()
+                            .map(|v| v.as_object().map(|o| o.iter().filter(|(_, x)| x["connected"] == true).map(|(k, _)| k.clone()).collect::<Vec<_>>().join(", ")).unwrap_or_default())
+                            .unwrap_or_default();
+                        Some(issues::private_context(&app.goals(), &app.file("memory"), &status, &connected))
+                    } else {
+                        None
+                    };
+                    let public = sched::section(&app.goals(), "Public profile");
+                    (issues::brief(&c, issue, agent, &public, private.as_deref()), issues::expand_skills(agent, &studio::enabled_skill_slugs(&app.data)))
+                }
+                None => (studio::brief(&job.prompt, &sched::section(&app.goals(), "Public profile")), studio::enabled_skill_slugs(&app.data)),
+            };
+            // An agent run gets the whole brief on stdin (spec §2.3); a studio run reads BRIEF.md.
+            if job.kind == "agent_run" {
+                prompt = brief.clone();
+            }
+            match studio::prepare(&app.data, &c, &job, &brief, &skills, oc) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     *app.running.lock().unwrap() = None;
@@ -282,11 +375,10 @@ async fn worker(app: Arc<App>) {
         // Record what actually ran, so the job page shows the engine and model for background jobs too.
         let _ = c.execute("UPDATE jobs SET model=?1, effort=?2 WHERE id=?3", params![model, effort, job.id]);
         let atts: Vec<uploads::Attachment> = job.attachments.as_deref().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
-        // Studio files go to the workspace's inputs/ instead of the prompt.
+        // Workspace files go to the workspace's inputs/ instead of the prompt.
         let mut content = (!atts.is_empty() && sandbox.is_none()).then(|| uploads::content(&prompt, &dir, &atts));
         // OpenCode takes the text (attached text files already inlined) on stdin and images or PDFs as --file;
-        // a studio job's inputs are already in its workspace, so it never passes host paths (spec v4.6 §5).
-        let mut prompt = prompt;
+        // a workspace run's inputs are already in its sandbox, so it never passes host paths (spec v4.6 §5).
         let files: Vec<PathBuf> = if oc && sandbox.is_none() { atts.iter().filter(|a| a.kind != "text").map(|a| dir.join("attachments").join(&a.file)).collect() } else { vec![] };
         if oc {
             if let Some(t) = content.take().and_then(|c| c[0]["text"].as_str().map(String::from)) {
@@ -298,7 +390,11 @@ async fn worker(app: Arc<App>) {
         let jid = job.id;
         let send = move |d: String| { let _ = tx.send((jid, d)); };
         let stream: Option<&(dyn Fn(String) + Send + Sync)> = if job.kind == "chat" { Some(&send) } else { None };
-        let outcome = runner::run(&bin, &model, effort, &job.kind, &prompt, content.as_deref(), &files, sandbox.as_ref(), &cwd, &dir, &cancel, stream).await;
+        // Live run steps (v5 §3) go to the WebSocket, not the chat stream.
+        let tx_steps = app.steps.clone();
+        let send_steps = move |v: serde_json::Value| { let _ = tx_steps.send((jid, v)); };
+        let steps_cb: Option<&(dyn Fn(serde_json::Value) + Send + Sync)> = if job.kind == "agent_run" { Some(&send_steps) } else { None };
+        let outcome = runner::run(&bin, &model, effort, &job.kind, job.profile.as_deref(), &prompt, content.as_deref(), &files, sandbox.as_ref(), &cwd, &dir, &cancel, stream, steps_cb).await;
         *app.running.lock().unwrap() = None;
         // Sandbox proxy denials become job events (spec v4.6 §4.3): an injection attempt is visible.
         if let runner::Outcome::Finished(ref r) | runner::Outcome::Crashed(_, ref r) = outcome {
@@ -329,11 +425,14 @@ fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
         }
         if let Some(until) = r.rejected_until {
             let _ = db::set_setting(&c, "rejected_until", &until.to_string());
-            if job.kind == "studio" {
-                // Never requeued: a rerun spends real time and its workspace is gone (v4.4 §9 B6).
+            if job.kind == "studio" || job.kind == "agent_run" {
+                // Never requeued: a rerun spends real time (v4.4 §9 B6, v5 §2.6).
                 let msg = "Claude's usage limit was reached; press Try again later";
-                let _ = c.execute("UPDATE jobs SET state='failed', finished_at=?1, error=?2 WHERE id=?3 AND state='running'", params![now, msg, job.id]);
+                let _ = c.execute("UPDATE jobs SET state='failed', finished_at=?1, error=?2, failure_reason='usage_limit' WHERE id=?3 AND state='running'", params![now, msg, job.id]);
                 db::event(&c, Some(job.id), "failed", msg);
+                if job.kind == "agent_run" {
+                    issues::finish_run(&c, job, "failed");
+                }
                 return;
             }
             // A rejection is not the job's fault: requeue without using an attempt.
@@ -347,16 +446,19 @@ fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
         Cancelled => ("cancelled", "cancelled by user".to_string()),
         Finished(r) => {
             let ok = !r.is_error && r.subtype == "success";
+            let err = (!ok).then(|| error_text(&r));
+            let reason = err.as_deref().map(runner::failure_reason);
             let _ = c.execute(
-                "UPDATE jobs SET state=?1, finished_at=?2, output=?3, error=?4, num_turns=?5, cost_usd=?6, session_id=?7 WHERE id=?8 AND state='running'",
+                "UPDATE jobs SET state=?1, finished_at=?2, output=?3, error=?4, num_turns=?5, cost_usd=?6, session_id=?7, failure_reason=?8 WHERE id=?9 AND state='running'",
                 params![
                     if ok { "succeeded" } else { "failed" },
                     now,
                     r.output,
-                    (!ok).then(|| error_text(&r)),
+                    err,
                     r.num_turns,
                     r.cost_usd,
                     r.session_id,
+                    reason,
                     job.id
                 ],
             );
@@ -364,16 +466,19 @@ fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
             if ok {
                 after_success(app, &c, job, r.output.as_deref().unwrap_or(""));
             }
+            if job.kind == "agent_run" {
+                issues::finish_run(&c, job, if ok { "succeeded" } else { "failed" });
+            }
             return;
         }
-        Crashed(e, _) if attempts < 2 && job.kind != "studio" => {
+        Crashed(e, _) if attempts < 2 && job.kind != "studio" && job.kind != "agent_run" => {
             let _ = c.execute("UPDATE jobs SET state='queued', error=?1 WHERE id=?2 AND state='running'", params![e, job.id]);
             db::event(&c, Some(job.id), "retry", &e);
             return;
         }
         // A studio run that hit the wall keeps whatever it had published to outputs/ (v4.6): the
         // workspace is about to be deleted, so salvage the partial cut instead of losing the run.
-        Crashed(e, r) if job.kind == "studio" && r.timed_out => {
+        Crashed(e, r) if workspace_run_job(job) && r.timed_out => {
             let names = studio::collect(&app.data, &c, job.id, &studio::workspace(job.id));
             if names.is_empty() {
                 ("failed", format!("{e}. Try again with a longer Studio time limit in Settings, or pick a stronger model."))
@@ -384,8 +489,17 @@ fn finish(app: &App, job: &db::Job, outcome: runner::Outcome) {
         }
         Crashed(e, _) => ("failed", e),
     };
-    let _ = c.execute("UPDATE jobs SET state=?1, finished_at=?2, error=?3 WHERE id=?4 AND state='running'", params![state, now, msg, job.id]);
+    let reason = (state == "failed").then(|| runner::failure_reason(&msg));
+    let _ = c.execute("UPDATE jobs SET state=?1, finished_at=?2, error=?3, failure_reason=?4 WHERE id=?5 AND state='running'", params![state, now, msg, reason, job.id]);
     db::event(&c, Some(job.id), state, &msg);
+    if job.kind == "agent_run" {
+        issues::finish_run(&c, job, state);
+    }
+}
+
+/// Studio and agent runs with the workspace profile: the sandboxed kinds.
+fn workspace_run_job(job: &db::Job) -> bool {
+    job.kind == "studio" || (job.kind == "agent_run" && job.profile.as_deref() == Some("workspace"))
 }
 
 /// Chat replies become proposal cards; creatives become PNGs.
@@ -403,6 +517,7 @@ fn after_success(app: &App, c: &rusqlite::Connection, job: &db::Job, output: &st
                     chat::Proposal::Memory { text } => serde_json::json!({"text": text}),
                     chat::Proposal::Creative { brief } => serde_json::json!({"brief": brief}),
                     chat::Proposal::Studio { brief } => serde_json::json!({"brief": brief}),
+                    chat::Proposal::CreateIssue { title, description, agent_slug } => serde_json::json!({"title": title, "description": description, "agent_slug": agent_slug}),
                 };
                 let _ = c.execute(
                     "INSERT INTO proposals(thread_id,job_id,kind,payload,created_at) VALUES(?1,?2,?3,?4,?5)",
@@ -421,6 +536,15 @@ fn after_success(app: &App, c: &rusqlite::Connection, job: &db::Job, output: &st
                 db::event(c, Some(job.id), "failed", msg);
             } else {
                 db::event(c, Some(job.id), "deliverables", &names.join(", "));
+            }
+        }
+        // A workspace agent run may legitimately write no files (spec §2.4); any it did write are kept.
+        "agent_run" => {
+            if job.profile.as_deref() == Some("workspace") {
+                let names = studio::collect(&app.data, c, job.id, &studio::workspace(job.id));
+                if !names.is_empty() {
+                    db::event(c, Some(job.id), "deliverables", &names.join(", "));
+                }
             }
         }
         "creative" => {

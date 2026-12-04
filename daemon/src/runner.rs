@@ -198,17 +198,19 @@ pub struct OpenCodeAgent {
     pub config: String,
 }
 
-/// The `OPENCODE_CONFIG_CONTENT` for a kind, or `None` for Claude-only kinds (studio).
+/// The `OPENCODE_CONFIG_CONTENT` for a kind, or `None` for kinds OpenCode cannot run.
 /// Every agent starts from deny-all, so the daemon's fixed list is the whole surface.
-pub fn opencode_agent(kind: &str) -> Option<OpenCodeAgent> {
-    let turns = tools_for(kind)?.turns;
-    let (name, system, allows) = match kind {
-        "chat" => ("posd-chat", "You are the author's chief of staff. You have no tools: answer from the conversation only.", vec![]),
-        "brief" | "drafts" | "weekly_review" | "github_profile" | "career" | "creative" => ("posd-none", "You are the author's chief of staff. You have no tools: answer from the information you are given.", vec![]),
-        "research" | "task" | "ideas" => ("posd-web", "You are the author's chief of staff. You may search and fetch the web; use nothing else.", vec![("webfetch", "*"), ("websearch", "*")]),
-        "eng_review" => ("posd-repo", "You are the author's chief of staff reviewing an engineering repository. You may read, glob and grep inside it; use nothing else.", vec![("read", "*"), ("glob", "*"), ("grep", "*")]),
+/// `profile` matters only for `agent_run` (v5 §2.2): a workspace run gets the studio surface.
+pub fn opencode_agent(kind: &str, profile: Option<&str>) -> Option<OpenCodeAgent> {
+    let (name, system, allows, turns): (&'static str, &'static str, Vec<(&'static str, &'static str)>, u32) = match (kind, profile) {
+        ("agent_run", Some("workspace")) => ("posd-studio", "You are the author's studio agent. Work only inside your working folder, follow BRIEF.md, and use your skills.", vec![("shell", "*"), ("skill", "*"), ("read", "*"), ("glob", "*"), ("grep", "*"), ("external_directory", "*")], 200),
+        ("agent_run", _) => ("posd-chat", "You are the author's chief of staff. You have no tools: answer from the information you are given.", vec![], 20),
+        ("chat", _) => ("posd-chat", "You are the author's chief of staff. You have no tools: answer from the conversation only.", vec![], 3),
+        ("brief" | "drafts" | "weekly_review" | "github_profile" | "career" | "creative", _) => ("posd-none", "You are the author's chief of staff. You have no tools: answer from the information you are given.", vec![], 3),
+        ("research" | "task" | "ideas", _) => ("posd-web", "You are the author's chief of staff. You may search and fetch the web; use nothing else.", vec![("webfetch", "*"), ("websearch", "*")], 30),
+        ("eng_review", _) => ("posd-repo", "You are the author's chief of staff reviewing an engineering repository. You may read, glob and grep inside it; use nothing else.", vec![("read", "*"), ("glob", "*"), ("grep", "*")], 25),
         // The studio agent (spec v4.6 §5): bwrap is the real boundary, so external reads are fine.
-        "studio" => ("posd-studio", "You are the author's studio agent. Work only inside your working folder, follow BRIEF.md, and use your skills.", vec![("shell", "*"), ("skill", "*"), ("read", "*"), ("glob", "*"), ("grep", "*"), ("external_directory", "*")]),
+        ("studio", _) => ("posd-studio", "You are the author's studio agent. Work only inside your working folder, follow BRIEF.md, and use your skills.", vec![("shell", "*"), ("skill", "*"), ("read", "*"), ("glob", "*"), ("grep", "*"), ("external_directory", "*")], 200),
         _ => return None,
     };
     let mut permissions = vec![serde_json::json!({"action": "*", "resource": "*", "effect": "deny"})];
@@ -227,22 +229,82 @@ pub fn opencode_agent(kind: &str) -> Option<OpenCodeAgent> {
     Some(OpenCodeAgent { name, config: serde_json::json!({ "agents": agents }).to_string() })
 }
 
+/// One step from a stream line, for the live run list (v5 §3): `tool_use` starts a step,
+/// `tool_result` finishes it. The client merges by id.
+pub fn step_from_line(line: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v["type"] == "tool_use" {
+        let input = &v["part"]["state"]["input"];
+        let detail = ["command", "path", "filePath", "url", "query", "pattern"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
+        return Some(serde_json::json!({"id": v["part"]["id"], "tool": v["part"]["tool"], "detail": detail.chars().take(160).collect::<String>(), "state": "running"}));
+    }
+    if v["type"] == "tool_result" {
+        return Some(serde_json::json!({"id": v["part"]["id"], "state": "done"}));
+    }
+    // Claude's transcript shape: tool_use blocks inside an assistant message.
+    if v["type"] == "assistant" {
+        if let Some(block) = v["message"]["content"].as_array()?.iter().find(|b| b["type"] == "tool_use") {
+            let input = &block["input"];
+            let detail = ["command", "query", "url", "file_path", "pattern", "path"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
+            return Some(serde_json::json!({"id": block["id"], "tool": block["name"], "detail": detail.chars().take(160).collect::<String>(), "state": "done"}));
+        }
+    }
+    None
+}
+
+/// The failure reasons of v5 §2.6: a fixed list, so the UI can say one plain sentence per case.
+pub fn failure_reason(e: &str) -> &'static str {
+    let e = e.to_ascii_lowercase();
+    if e.contains("timed out") {
+        "timeout"
+    } else if e.contains("disk almost full") {
+        "disk_full"
+    } else if e.contains("usage limit") || e.contains("rate limit") {
+        "usage_limit"
+    } else if e.contains("authenticate") || e.contains("signed out") || e.contains("auth login") {
+        "signed_out"
+    } else if e.contains("bwrap") || e.contains("bubblewrap") || e.contains("socat") || e.contains("sandbox") {
+        "sandbox_unavailable"
+    } else if e.contains("not installed") || e.contains("cannot start") {
+        "agent_unavailable"
+    } else if e.contains("context") && (e.contains("overflow") || e.contains("length")) {
+        "context_overflow"
+    } else if e.contains("max_turns") || e.contains("max turns") {
+        "max_turns"
+    } else if e.contains("interrupted") {
+        "interrupted"
+    } else if e.contains("cancelled") || e.contains("canceled") {
+        "cancelled"
+    } else {
+        "agent_error"
+    }
+}
+
 /// `bin` is `claude`, or `opencode` when `model` is an OpenCode `provider/model` id (`files` go as `--file`).
-/// `sandbox` is required for `studio` (either engine) and ignored otherwise. An OpenCode studio run
-/// with the sandbox enabled is wrapped in bubblewrap with the filtering proxy (spec v4.6 §4).
+/// `sandbox` is required for `studio` and `agent_run`/`workspace` runs (either engine); an OpenCode
+/// workspace run is wrapped in bubblewrap with the filtering proxy (spec v4.6 §4). `profile` is
+/// `Some("workspace")` or `Some("none")` for `agent_run`, ignored for other kinds.
 #[allow(clippy::too_many_arguments)]
-pub async fn run(bin: &str, model: &str, effort: Option<&str>, kind: &str, prompt: &str, content: Option<&[serde_json::Value]>, files: &[std::path::PathBuf], sandbox: Option<&Sandbox>, cwd: &Path, out: &Path, cancel: &Notify, on_delta: Option<&(dyn Fn(String) + Send + Sync)>) -> Outcome {
-    let Some(Profile { tools, allowed, turns, timeout }) = tools_for(kind) else {
-        return Outcome::Crashed(format!("unknown job kind {kind}"), RunResult::default());
+pub async fn run(bin: &str, model: &str, effort: Option<&str>, kind: &str, profile: Option<&str>, prompt: &str, content: Option<&[serde_json::Value]>, files: &[std::path::PathBuf], sandbox: Option<&Sandbox>, cwd: &Path, out: &Path, cancel: &Notify, on_delta: Option<&(dyn Fn(String) + Send + Sync)>, on_steps: Option<&(dyn Fn(Value) + Send + Sync)>) -> Outcome {
+    // The profile table (v5 §2.2): an agent run's tools, turns and timeout depend on its profile.
+    let (tools, allowed, turns, default_timeout): (&str, &[&str], u32, std::time::Duration) = match (kind, profile) {
+        ("agent_run", Some("workspace")) => ("Bash,Skill,Read", &[], 200, std::time::Duration::from_secs(45 * 60)),
+        ("agent_run", _) => ("", &[], 20, std::time::Duration::from_secs(20 * 60)),
+        _ => match tools_for(kind) {
+            Some(p) => (p.tools, p.allowed, p.turns, p.timeout),
+            None => return Outcome::Crashed(format!("unknown job kind {kind}"), RunResult::default()),
+        },
     };
-    // Studio runs use the `studio_timeout` setting when the worker passed one (v4.6).
-    let timeout = sandbox.and_then(|s| s.timeout).unwrap_or(timeout);
+    // Workspace runs use the `studio_timeout` setting when the worker passed one (v4.6).
+    let timeout = sandbox.and_then(|s| s.timeout).unwrap_or(default_timeout);
     let oc = model.contains('/');
-    let oc_agent = if oc { opencode_agent(kind) } else { None };
+    let oc_agent = if oc { opencode_agent(kind, profile) } else { None };
     if oc && oc_agent.is_none() {
         return Outcome::Crashed(format!("OpenCode cannot run {kind} jobs"), RunResult::default());
     }
-    let studio = if kind == "studio" {
+    // Which runs get the workspace sandbox: studio, and agent runs with the workspace profile.
+    let workspace = kind == "studio" || (kind == "agent_run" && profile == Some("workspace"));
+    let studio = if workspace {
         match sandbox {
             Some(s) => Some(s),
             None => return Outcome::Crashed("studio needs its sandbox".into(), RunResult::default()),
@@ -367,6 +429,8 @@ pub async fn run(bin: &str, model: &str, effort: Option<&str>, kind: &str, promp
     let work = async {
         let out = async {
             let mut lines = BufReader::new(stdout).lines();
+            let mut pending: Vec<Value> = vec![];
+            let mut last = std::time::Instant::now();
             while let Ok(Some(l)) = lines.next_line().await {
                 if let Some(f) = transcript.as_mut() {
                     let _ = f.write_all(l.as_bytes()).await;
@@ -376,6 +440,17 @@ pub async fn run(bin: &str, model: &str, effort: Option<&str>, kind: &str, promp
                 if let (Some(f), Some(d)) = (on_delta, delta) {
                     f(d);
                 }
+                // Live run steps, batched at ~150 ms (v5 §3).
+                if let (Some(f), Some(s)) = (on_steps, step_from_line(&l)) {
+                    pending.push(s);
+                    if pending.len() >= 8 || last.elapsed() >= Duration::from_millis(150) {
+                        f(serde_json::Value::Array(std::mem::take(&mut pending)));
+                        last = std::time::Instant::now();
+                    }
+                }
+            }
+            if let (Some(f), false) = (on_steps, pending.is_empty()) {
+                f(serde_json::Value::Array(pending));
             }
         };
         // Read stderr at the same time, or a full stderr pipe would block the agent forever.
@@ -499,7 +574,7 @@ mod tests {
 
     #[test]
     fn opencode_agents_are_fixed_per_kind() {
-        let cfg = |k: &str| serde_json::from_str::<Value>(&opencode_agent(k).unwrap().config).unwrap();
+        let cfg = |k: &str| serde_json::from_str::<Value>(&opencode_agent(k, None).unwrap().config).unwrap();
         let (chat, web, repo, studio) = (cfg("chat"), cfg("research"), cfg("eng_review"), cfg("studio"));
         // V2 shape: `agents`, `system`, ordered `permissions` (not the deprecated V1 `agent`/`permission`).
         for c in [&chat, &web, &repo, &studio] {
@@ -584,7 +659,7 @@ not json
         let dir = std::env::temp_dir().join(format!("posd-oc-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for bin in ["opencode", "claude"] {
-            match run(bin, if bin == "opencode" { "testprov/free" } else { "sonnet" }, None, "studio", "hi", None, &[], None, &dir, &dir, &Notify::new(), None).await {
+            match run(bin, if bin == "opencode" { "testprov/free" } else { "sonnet" }, None, "studio", None, "hi", None, &[], None, &dir, &dir, &Notify::new(), None, None).await {
                 Outcome::Crashed(e, _) => assert!(e.contains("studio needs its sandbox"), "{bin}: {e}"),
                 _ => panic!("studio must be refused without a sandbox on {bin}"),
             }
@@ -611,7 +686,7 @@ not json
         std::fs::create_dir_all(&ws).unwrap();
         let sandbox = Sandbox { workspace: ws.clone(), enabled: crate::studio::sandbox_on(), settings: None, plugin_dir: None, socket: None, kokoro: None, timeout: None };
         assert!(!sandbox.enabled, "the e2e gate must be on for this test to be honest");
-        let outcome = run(fake.to_str().unwrap(), "testprov/free", None, "studio", "hi", None, &[], Some(&sandbox), &ws, &dir, &Notify::new(), None).await;
+        let outcome = run(fake.to_str().unwrap(), "testprov/free", None, "studio", None, "hi", None, &[], Some(&sandbox), &ws, &dir, &Notify::new(), None, None).await;
         unsafe {
             std::env::remove_var("POS_E2E");
             std::env::remove_var("POS_SANDBOX");
@@ -634,12 +709,12 @@ not json
         let fake = dir.join("fake-claude");
         std::fs::write(&fake, format!("#!/bin/sh\ncat > /dev/null\ncat <<'EOF'\n{STREAM}\nEOF\n")).unwrap();
         std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        match run(fake.to_str().unwrap(), "sonnet", None, "brief", "hi", None, &[], None, &dir, &dir, &Notify::new(), None).await {
+        match run(fake.to_str().unwrap(), "sonnet", None, "brief", None, "hi", None, &[], None, &dir, &dir, &Notify::new(), None, None).await {
             Outcome::Finished(r) => assert_eq!(r.output.as_deref(), Some("ok")),
             _ => panic!("expected finished"),
         }
         assert!(dir.join("transcript.jsonl").exists());
-        assert!(matches!(run(fake.to_str().unwrap(), "sonnet", None, "studio", "hi", None, &[], None, &dir, &dir, &Notify::new(), None).await, Outcome::Crashed(..)), "studio never runs without its sandbox");
+        assert!(matches!(run(fake.to_str().unwrap(), "sonnet", None, "studio", None, "hi", None, &[], None, &dir, &dir, &Notify::new(), None, None).await, Outcome::Crashed(..)), "studio never runs without its sandbox");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

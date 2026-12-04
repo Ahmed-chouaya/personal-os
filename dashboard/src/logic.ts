@@ -48,5 +48,6 @@ export const PROPOSAL_COPY: Record<string, { q: (p: Proposal) => string; consequ
   post: { q: p => `Schedule this post for ${p.payload.platform === 'x' ? 'X' : String(p.payload.platform ?? 'a platform')}?`, consequence: 'Opens the schedule form. Nothing is published until you confirm the exact text and time.', why: 'Posting always needs your approval' },
   memory: { q: () => 'Save this to memory?', consequence: 'Adds one line to memory.md. Every private job will read it.', why: 'Memory changes need your approval' },
   creative: { q: () => 'Make this image?', consequence: 'A designer with no tools draws it from this brief. Nothing leaves your PC except to Claude.', why: 'Chat steps need your click' },
-  studio: { q: () => 'Make this in the studio?', consequence: 'An agent renders it on this PC in a sandbox, with your skills and voice. This brief and the attached files go to Claude; it can take up to 45 minutes.', why: 'Studio jobs need your click' },
+  studio: { q: () => 'Make this in the studio?', consequence: 'An agent renders it on this PC in a sandbox, with your skills and voice. This brief and the attached files go to Claude; it can take a while (the Studio time limit is in Settings).', why: 'Studio jobs need your click' },
+  create_issue: { q: p => `Create “${String(p.payload.title ?? 'an issue')}” for an agent?`, consequence: 'Opens an issue and starts a run on it. The description and the files from this message go to the agent; with a workspace agent they leave your PC to the model you picked.', why: 'Agent runs need your click' },
 }

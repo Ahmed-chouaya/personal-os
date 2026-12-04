@@ -162,6 +162,24 @@ fn build_plugin(skills: &Path, out: &Path) -> std::io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// The same plugin folder, but only the given slugs (a v5 agent's skills).
+fn build_plugin_by_slug(skills: &Path, slugs: &[String], out: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(out.join(".claude-plugin"))?;
+    std::fs::write(out.join(".claude-plugin/plugin.json"), r#"{"name":"pos-studio","description":"Personal OS studio skills","version":"1.0.0"}"#)?;
+    for name in slugs {
+        let dir = skills.join(name);
+        if dir.join("SKILL.md").is_file() {
+            copy_tree(&dir, &out.join("skills").join(name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Every enabled skill slug (the studio's list; agent runs use their own).
+pub fn enabled_skill_slugs(data: &Path) -> Vec<String> {
+    enabled_skills(&data.join("skills")).map(|v| v.into_iter().map(|(n, _)| n).collect()).unwrap_or_default()
+}
+
 /// A safe file name for `inputs/`: the last path part, plain characters only.
 fn input_name(name: &str, n: usize) -> String {
     let base: String = Path::new(name).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default().chars().map(|c| if c.is_alphanumeric() || "._- ".contains(c) { c } else { '_' }).collect();
@@ -178,9 +196,10 @@ fn remove(p: &Path) {
 }
 
 /// Prepares a fresh workspace and returns the sandbox for the runner. Fails with a plain reason.
-/// `oc` picks the engine (spec v4.6): OpenCode gets skills in `.opencode/skills/` and an auth-only
-/// login DB copy instead of a Claude plugin folder and settings file.
-pub fn prepare(data: &Path, c: &Connection, job: &db::Job, public_profile: &str, oc: bool) -> Result<crate::runner::Sandbox, String> {
+/// `brief` is the full BRIEF.md text; `skills` are the slugs to copy (v5: an agent's list, the
+/// studio's every enabled skill). `oc` picks the engine: OpenCode gets skills in `.opencode/skills/`
+/// and an auth-only login DB copy instead of a Claude plugin folder and settings file.
+pub fn prepare(data: &Path, c: &Connection, job: &db::Job, brief: &str, skills: &[String], oc: bool) -> Result<crate::runner::Sandbox, String> {
     let ws = workspace(job.id);
     let plugin = plugin_dir(job.id);
     remove(&ws);
@@ -194,7 +213,7 @@ pub fn prepare(data: &Path, c: &Connection, job: &db::Job, public_profile: &str,
         std::fs::create_dir_all(ws.join(d)).map_err(|e| e.to_string())?;
     }
     let kokoro = PathBuf::from(db::setting(c, "kokoro_dir").trim());
-    std::fs::write(ws.join("BRIEF.md"), brief(&job.prompt, public_profile)).map_err(|e| e.to_string())?;
+    std::fs::write(ws.join("BRIEF.md"), brief).map_err(|e| e.to_string())?;
     std::fs::write(ws.join("voice.sh"), voice_sh(&kokoro)).map_err(|e| e.to_string())?;
     std::fs::set_permissions(ws.join("voice.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| e.to_string())?;
     let jdir = data.join("jobs").join(job.id.to_string());
@@ -213,12 +232,13 @@ pub fn prepare(data: &Path, c: &Connection, job: &db::Job, public_profile: &str,
     };
     if oc {
         // Skills where OpenCode reads them (spec v4.6 §5); no Claude plugin on this path.
-        let mut names = vec![];
-        for (name, dir) in enabled_skills(&data.join("skills")).map_err(|e| format!("could not prepare skills: {e}"))? {
-            copy_tree(&dir, &ws.join(".opencode/skills").join(&name)).map_err(|e| format!("could not prepare skills: {e}"))?;
-            names.push(name);
+        for name in skills {
+            let dir = data.join("skills").join(name);
+            if dir.join("SKILL.md").is_file() {
+                copy_tree(&dir, &ws.join(".opencode/skills").join(name)).map_err(|e| format!("could not prepare skills: {e}"))?;
+            }
         }
-        db::event(c, Some(job.id), "studio", &format!("skills: {}", if names.is_empty() { "none".into() } else { names.join(", ") }));
+        db::event(c, Some(job.id), "studio", &format!("skills: {}", if skills.is_empty() { "none".into() } else { skills.join(", ") }));
         if sandbox.enabled {
             // An auth-only copy of the OpenCode login (spec v4.6 §5), skipped under the e2e gate.
             let provider = job.model.as_deref().and_then(|m| m.split('/').next()).unwrap_or_default().to_string();
@@ -227,7 +247,7 @@ pub fn prepare(data: &Path, c: &Connection, job: &db::Job, public_profile: &str,
             sandbox.socket = Some(jdir.join("studio-proxy.sock"));
         }
     } else {
-        let skills = build_plugin(&data.join("skills"), &plugin).map_err(|e| format!("could not prepare skills: {e}"))?;
+        build_plugin_by_slug(&data.join("skills"), skills, &plugin).map_err(|e| format!("could not prepare skills: {e}"))?;
         db::event(c, Some(job.id), "studio", &format!("skills: {}", if skills.is_empty() { "none".into() } else { skills.join(", ") }));
         let settings_file = jdir.join("studio-settings.json");
         std::fs::create_dir_all(&jdir).map_err(|e| e.to_string())?;
@@ -408,18 +428,20 @@ pub(crate) mod tests {
         let c = db::mem();
         let id = db::add_job(&c, "user", "studio", None, "canary", "make a poster", 0).unwrap();
         let job = db::get_job(&c, id).unwrap().unwrap();
+        let brief = brief("make a poster", "the author");
+        let skills = vec!["demo".to_string()];
         // OpenCode: skills land in .opencode/skills, no Claude plugin or settings, no proxy.
-        let oc = prepare(&data, &c, &job, "the author", true).unwrap();
+        let oc = prepare(&data, &c, &job, &brief, &skills, true).unwrap();
         assert!(oc.workspace.join(".opencode/skills/demo/SKILL.md").is_file(), "the enabled skill is where OpenCode reads it");
-        assert!(!oc.workspace.join(".opencode/skills/off").exists(), "disabled skills are not copied");
+        assert!(!oc.workspace.join(".opencode/skills/off").exists(), "only the given slugs are copied");
         assert!(oc.settings.is_none() && oc.plugin_dir.is_none() && oc.socket.is_none(), "no Claude artifacts, no proxy under the e2e gate");
         assert!(!oc.enabled);
         assert_eq!(oc.timeout.map(|t| t.as_secs()), Some(90 * 60), "the studio_timeout default (v4.6)");
         assert!(oc.workspace.join("BRIEF.md").is_file() && oc.workspace.join("voice.sh").is_file(), "the brief and narration are engine-independent");
-        let brief = std::fs::read_to_string(oc.workspace.join("BRIEF.md")).unwrap();
-        assert!(brief.contains("copy it into `outputs/`"), "a timeout must still leave a partial cut: {brief}");
+        let b = std::fs::read_to_string(oc.workspace.join("BRIEF.md")).unwrap();
+        assert!(b.contains("copy it into `outputs/`"), "a timeout must still leave a partial cut: {b}");
         // Claude: the plugin folder and settings file, exactly as in v4.4.
-        let cl = prepare(&data, &c, &job, "the author", false).unwrap();
+        let cl = prepare(&data, &c, &job, &brief, &skills, false).unwrap();
         assert!(cl.plugin_dir.as_ref().unwrap().join("skills/demo/SKILL.md").is_file());
         assert!(cl.settings.is_some());
         assert!(!cl.workspace.join(".opencode/skills/demo").exists(), "no OpenCode layout on the Claude path");

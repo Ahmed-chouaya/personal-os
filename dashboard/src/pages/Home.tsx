@@ -12,6 +12,7 @@ import { friendlyError, Kbd, Segmented, useFetch } from '../ui'
 const LAST_SEEN = 'pos.lastSeen'
 
 const KIND_LABEL: Record<string, (p: Need['proposal'] & object) => string> = {
+  create_issue: p => `Issue for an agent: ${String((p.payload as { title?: string }).title ?? '')}`,
   research: () => 'Web research', memory: () => 'Save to memory', creative: () => 'Make an image',
   read: p => `Read ${String(p.payload.slug ?? 'an account')}`, post: p => `${p.payload.platform === 'x' ? 'X' : p.payload.platform === 'reddit' ? 'Reddit' : 'LinkedIn'} post`,
 }

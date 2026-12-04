@@ -87,7 +87,7 @@ export interface Proposal {
   id: number
   thread_id: number
   job_id: number
-  kind: 'research' | 'read' | 'post' | 'memory' | 'creative' | 'studio'
+  kind: 'research' | 'read' | 'post' | 'memory' | 'creative' | 'studio' | 'create_issue'
   payload: Record<string, unknown>
   state: string
   result_job_id?: number | null
