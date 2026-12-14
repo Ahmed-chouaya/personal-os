@@ -392,9 +392,8 @@ mod tests {
 
     #[test]
     fn auth_copy_filters_to_the_selected_provider() {
-        let dir = std::env::temp_dir().join(format!("posd-ocauth-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = crate::testdir::Scratch::new("ocsandbox-auth");
+        let dir = scratch.path().to_path_buf();
         let live = dir.join("live.db");
         let c = Connection::open(&live).unwrap();
         c.execute_batch(
@@ -429,8 +428,8 @@ mod tests {
 
     #[test]
     fn argv_confinement_invariants() {
-        let dir = std::env::temp_dir().join(format!("posd-ocargv-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = crate::testdir::Scratch::new("ocsandbox-argv");
+        let dir = scratch.path().to_path_buf();
         for d in ["usr", "etc/ssl", "home/.local/bin", "home/.cache/uv"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
@@ -495,9 +494,8 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_socket_lifecycle() {
-        let dir = std::env::temp_dir().join(format!("posd-ocproxy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = crate::testdir::Scratch::new("ocsandbox-proxy");
+        let dir = scratch.path().to_path_buf();
         let proxy = Proxy::start(dir.join("p.sock")).await.unwrap();
         assert!(proxy.denials().is_empty());
         // A second proxy on the same path replaces the stale socket instead of failing.

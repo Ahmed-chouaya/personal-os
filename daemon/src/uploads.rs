@@ -226,8 +226,8 @@ mod tests {
 
     #[test]
     fn video_stills_become_image_blocks() {
-        let dir = std::env::temp_dir().join(format!("posd-vid-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = crate::testdir::Scratch::new("uploads-video");
+        let dir = scratch.path().to_path_buf();
         let job = dir.join("job");
         std::fs::create_dir_all(job.join("attachments")).unwrap();
         let src = job.join("attachments/0");
@@ -259,7 +259,8 @@ mod tests {
 
     #[test]
     fn save_take_and_content_round_trip() {
-        let data = std::env::temp_dir().join(format!("posd-up-{}", std::process::id()));
+        let scratch = crate::testdir::Scratch::new("uploads-round-trip");
+        let data = scratch.path().to_path_buf();
         let (img, _) = save(&data, "shot.png", b"\x89PNG\r\n\x1a\nxx").unwrap();
         let (txt, a) = save(&data, "../../etc/notes.md", b"revenue up 12%").unwrap();
         assert!(valid_id(&img) && !a.name.contains('/'));

@@ -8,6 +8,8 @@ mod ocsandbox;
 mod runner;
 mod sched;
 mod studio;
+#[cfg(test)]
+mod testdir;
 mod uploads;
 
 use db::Db;

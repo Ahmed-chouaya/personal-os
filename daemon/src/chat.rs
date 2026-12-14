@@ -292,7 +292,8 @@ mod tests {
 
     #[test]
     fn svg_renders_and_loads_nothing_external() {
-        let dir = std::env::temp_dir().join(format!("posd-svg-{}", std::process::id()));
+        let scratch = crate::testdir::Scratch::new("chat-svg");
+        let dir = scratch.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("a.png");
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100"><rect width="100" height="100" fill="red"/><image href="/etc/hostname" width="10" height="10"/><image xlink:href="https://example.com/x.png" width="10" height="10"/></svg>"#;

@@ -349,6 +349,12 @@ pub(crate) mod tests {
     /// parallel in one process, and these variables are process-global.
     pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// The lock, recovered from poisoning: a panic in one env test must not fail the other two for a reason
+    /// that is not theirs. The variables themselves are still consistent under the lock.
+    pub(crate) fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn settings_hide_home_and_write_only_the_workspace() {
         let s = settings(Path::new("/w/7"), Path::new("/w/7.plugin"), Path::new("/k"), Some(Path::new("/n")), 1000, true);
@@ -366,7 +372,8 @@ pub(crate) mod tests {
 
     #[test]
     fn collect_takes_regular_files_only() {
-        let root = std::env::temp_dir().join(format!("posd-studio-{}", std::process::id()));
+        let scratch = crate::testdir::Scratch::new("studio-collect");
+        let root = scratch.path().to_path_buf();
         let (data, ws) = (root.join("data"), root.join("ws"));
         std::fs::create_dir_all(ws.join("outputs/sub")).unwrap();
         std::fs::create_dir_all(&data).unwrap();
@@ -383,21 +390,21 @@ pub(crate) mod tests {
         let (p, _, _) = deliverable(&c, &data, rows[0]["id"].as_i64().unwrap()).unwrap();
         assert!(p.starts_with(data.join("jobs/3/deliverables")) && p.exists());
         assert!(std::fs::read_to_string(root.join("secret")).is_ok(), "the symlink target is untouched");
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
     fn prepare_is_engine_aware() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = lock_env();
+        let scratch = crate::testdir::Scratch::new("studio-prepare");
+        let root = scratch.path().to_path_buf();
         // The e2e gate: sandbox off, so no auth copy and no proxy; only the file layout is tested.
         unsafe {
             std::env::set_var("POS_E2E", "1");
             std::env::set_var("POS_SANDBOX", "off");
             std::env::set_var("POS_CLAUDE", "/nonexistent-fake-claude");
-            std::env::set_var("POS_CACHE_DIR", format!("{}/posd-prep-{}", std::env::temp_dir().display(), std::process::id()));
+            std::env::set_var("POS_CACHE_DIR", &root);
+            std::env::set_var("POS_MIN_FREE_GB", "0");
         }
-        let root = std::env::temp_dir().join(format!("posd-prep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
         let data = root.join("data");
         for (slug, on) in [("demo", true), ("off", false)] {
             let sk = data.join("skills").join(slug);
@@ -428,8 +435,8 @@ pub(crate) mod tests {
             std::env::remove_var("POS_E2E");
             std::env::remove_var("POS_SANDBOX");
             std::env::remove_var("POS_CLAUDE");
+            std::env::remove_var("POS_MIN_FREE_GB");
         }
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -443,8 +450,9 @@ pub(crate) mod tests {
 
     #[test]
     fn sweep_removes_only_job_folders() {
-        let _g = ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!("posd-sweep-{}", std::process::id()));
+        let _g = lock_env();
+        let scratch = crate::testdir::Scratch::new("studio-sweep");
+        let root = scratch.path().to_path_buf();
         for d in ["studio/12", "studio/12.plugin", "studio/spike-1", "studio/forge-v3"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
@@ -454,6 +462,5 @@ pub(crate) mod tests {
         unsafe { std::env::remove_var("POS_CACHE_DIR") };
         assert!(!root.join("studio/12").exists() && !root.join("studio/12.plugin").exists());
         assert!(root.join("studio/spike-1").exists() && root.join("studio/forge-v3").exists() && root.join("studio/settings-spike.json").exists());
-        std::fs::remove_dir_all(&root).ok();
     }
 }

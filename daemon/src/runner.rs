@@ -581,22 +581,21 @@ not json
 
     #[tokio::test]
     async fn studio_never_runs_without_its_sandbox() {
-        let dir = std::env::temp_dir().join(format!("posd-oc-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::Scratch::new("runner-studio-refused");
+        let dir = dir.path();
         for bin in ["opencode", "claude"] {
             match run(bin, if bin == "opencode" { "testprov/free" } else { "sonnet" }, None, "studio", "hi", None, &[], None, &dir, &dir, &Notify::new(), None).await {
                 Outcome::Crashed(e, _) => assert!(e.contains("studio needs its sandbox"), "{bin}: {e}"),
                 _ => panic!("studio must be refused without a sandbox on {bin}"),
             }
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
     async fn opencode_studio_runs_without_the_sandbox_only_in_e2e() {
-        let _g = crate::studio::tests::ENV_LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join(format!("posd-ocstudio-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _g = crate::studio::tests::lock_env();
+        let scratch = crate::testdir::Scratch::new("runner-opencode-e2e");
+        let dir = scratch.path();
         // A fake opencode answering like `run --format json`, and the e2e gate that turns the
         // whole sandbox stack (bwrap, proxy, auth copy) off (sandbox_on requires both vars).
         let fake = dir.join("fake-opencode");
@@ -624,13 +623,12 @@ not json
             }
             _ => panic!("studio on OpenCode must run through the sandbox-off e2e path"),
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
     async fn runs_fake_claude() {
-        let dir = std::env::temp_dir().join(format!("posd-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = crate::testdir::Scratch::new("runner-fake-claude");
+        let dir = scratch.path();
         let fake = dir.join("fake-claude");
         std::fs::write(&fake, format!("#!/bin/sh\ncat > /dev/null\ncat <<'EOF'\n{STREAM}\nEOF\n")).unwrap();
         std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -638,8 +636,7 @@ not json
             Outcome::Finished(r) => assert_eq!(r.output.as_deref(), Some("ok")),
             _ => panic!("expected finished"),
         }
-        assert!(dir.join("transcript.jsonl").exists());
+        assert!(dir.join("transcript.jsonl").exists(), "the run wrote its transcript into its own directory");
         assert!(matches!(run(fake.to_str().unwrap(), "sonnet", None, "studio", "hi", None, &[], None, &dir, &dir, &Notify::new(), None).await, Outcome::Crashed(..)), "studio never runs without its sandbox");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }
