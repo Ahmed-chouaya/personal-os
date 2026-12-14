@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="personal-os">
+  <title>personal-os</title>
+  <path d="M128 48 A80 80 0 0 1 208 128" fill="none" stroke="#e6edf3" stroke-width="18" stroke-linecap="round"/>
+  <path d="M128 208 A80 80 0 0 1 48 128" fill="none" stroke="#e6edf3" stroke-width="18" stroke-linecap="round"/>
+  <circle cx="188" cy="68" r="15" fill="#38d9a9"/>
+  <circle cx="68" cy="188" r="15" fill="#38d9a9"/>
+</svg>

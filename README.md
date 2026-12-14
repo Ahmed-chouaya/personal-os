@@ -1,10 +1,41 @@
-# Personal OS
+<p align="center">
+  <img src="assets/banner.png" alt="personal-os: a daemon that works toward your goals, on your own machine" width="100%">
+</p>
+
+# personal-os
+
+A background daemon that works toward the goals in your `goals.md` and shows everything in a local dashboard. Rust daemon, React dashboard, your Claude subscription or an OpenCode model, and it listens on `127.0.0.1` only.
 
 [![CI](https://github.com/Ahmed-chouaya/personal-os/actions/workflows/ci.yml/badge.svg)](https://github.com/Ahmed-chouaya/personal-os/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/Ahmed-chouaya/personal-os?label=release)](https://github.com/Ahmed-chouaya/personal-os/releases)
+[![license](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue)](LICENSE)
+![tests](https://img.shields.io/badge/tests-58%20passing-brightgreen)
 
-A background daemon that works toward the goals in your `goals.md` and shows everything in a local dashboard. It runs on your Claude subscription or an OpenCode model, plus the Composio free tier. Change the job model in Settings.
+<p align="center">
+  <img src="assets/dashboard.png" alt="the personal-os overview: departments, their cadence, connectors, and what needs you" width="100%">
+</p>
 
-**Dashboard:** http://127.0.0.1:7878
+<p align="center"><i>The overview: every department, its cadence, what needs you, and one task queued from the CLI. No external account is connected in this screenshot.</i></p>
+
+**In three lines:**
+
+- **A department per area of your life**, each with a written job and a cadence you can change: daily brief, weekly review, repo review, drafts, skills, ideas, research.
+- **It acts only through cards you accept.** Reading an account, saving to memory, making an image, posting: each needs your click, and every action starts blocked.
+- **Everything stays on your machine.** The dashboard takes requests only from this host with a custom header, and no job gets a shell, file writes or MCP.
+
+## Install
+
+```sh
+git clone https://github.com/Ahmed-chouaya/personal-os.git && cd personal-os && scripts/install.sh
+```
+
+It builds the daemon and the dashboard, installs a `systemd --user` service and starts it at boot. Then open **http://127.0.0.1:7878**.
+
+<p align="center">
+  <img src="assets/demo.gif" alt="building the daemon and dashboard, starting posd, and queueing a task from the CLI" width="880">
+</p>
+
+<p align="center"><i>Build, start, and queue a task from the CLI. Real output from this machine.</i></p>
 
 ## What it does
 
@@ -45,16 +76,6 @@ Results come back into the thread, and you reply to continue.
 
 Score every result (Useful / Not useful, plus an optional reason and note). Scores go into later prompts. A research topic pauses after 3 "not useful" scores in a row.
 
-## When it stays idle
-
-Background work pauses when:
-- weekly Claude usage left is below the threshold (default 30%), when jobs run on a Claude model;
-- the daily budget (6 runs) is used up;
-- 5 results are waiting for your score;
-- Claude reports a rate limit, when jobs run on a Claude model.
-
-The Overview page shows the current reason. Your own tasks always run.
-
 ## Run
 
 ```sh
@@ -81,6 +102,16 @@ Environment overrides:
 | `POS_PORT` | `7878` | Dashboard port |
 | `POS_DATA_DIR` | `~/.local/share/personal-os/` | Data folder |
 | `ANTHROPIC_API_KEY` | (unset) | If set, agents use the API key instead of the subscription |
+
+## When it stays idle
+
+Background work pauses when:
+- weekly Claude usage left is below the threshold (default 30%), when jobs run on a Claude model;
+- the daily budget (6 runs) is used up;
+- 5 results are waiting for your score;
+- Claude reports a rate limit, when jobs run on a Claude model.
+
+The Overview page shows the current reason. Your own tasks always run.
 
 ## Safety
 
@@ -117,3 +148,7 @@ cd dashboard && npm run e2e:agent  # one agent test on your Claude Code login (u
 ```
 
 The e2e runner builds nothing itself. Build the daemon (`cargo build`) and the dashboard first. It starts an isolated daemon on a free port with a temporary data folder and fake `claude` / `composio` (`dashboard/e2e/`), so tests never touch your real data, accounts or quota. Traces of failures are in `dashboard/.e2e/results/`.
+
+## License
+
+MIT or Apache-2.0, at your choice. See `LICENSE-MIT` and `LICENSE-APACHE`.
