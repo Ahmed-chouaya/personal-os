@@ -1,5 +1,7 @@
 # Personal OS
 
+[![CI](https://github.com/Ahmed-chouaya/personal-os/actions/workflows/ci.yml/badge.svg)](https://github.com/Ahmed-chouaya/personal-os/actions/workflows/ci.yml)
+
 A background daemon that works toward the goals in your `goals.md` and shows everything in a local dashboard. It runs on your Claude subscription or an OpenCode model, plus the Composio free tier. Change the job model in Settings.
 
 **Dashboard:** http://127.0.0.1:7878
@@ -95,6 +97,15 @@ The daemon enforces this in code:
 - **The dashboard API** accepts requests only from this machine and only with a custom header, so agents and other websites can't use it.
 
 Design and decisions: `docs/designs/` (mvp, v1, v2-chat), `concepts_brief.md`. User manual: `docs/manual.md`.
+
+## Known limits
+
+What CI proves, and what it does not:
+
+- **CI runs `cargo test` in `daemon/` and `npm run build` in `dashboard/`.** That is the daemon's suite and the dashboard's type check and production build, on a clean Ubuntu runner.
+- **The desktop shell (`src-tauri/`) is not in CI.** It needs WebKitGTK and a display; GitHub's hosted runner has neither, so the Tauri app is built only locally.
+- **The end-to-end suite (`dashboard/e2e`) is not in CI.** It starts a real daemon and drives a browser; it runs on a developer machine. The **20 of 20** end-to-end result quoted in the v0.1.0 release came from an outside audit run, not from this repository's CI.
+- **Live model providers are not exercised.** The tests use a fake `claude` and a fake `composio`, so a provider change can pass CI and still break a real run.
 
 ## Develop
 
